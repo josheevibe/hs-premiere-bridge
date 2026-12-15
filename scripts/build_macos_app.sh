@@ -36,6 +36,7 @@ echo "[3/6] Apple Silicon VideoToolbox Fluid 하드웨어 미디어 엔진 컴�
   -framework CoreMedia \
   -framework CoreVideo \
   -framework VideoToolbox \
+  -framework AudioToolbox \
   "$PROJECT_ROOT/macos-app/FluidMediaEngine.m" \
   -o "$PROJECT_ROOT/bin/HSPremiereFluidEngine"
 chmod 755 "$PROJECT_ROOT/bin/HSPremiereFluidEngine"
@@ -71,9 +72,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.3.0</string>
+  <string>3.4.0</string>
   <key>CFBundleVersion</key>
-  <string>330</string>
+  <string>340</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>

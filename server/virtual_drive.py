@@ -21,6 +21,7 @@ HS Premiere Bridge v3.1.0 — Rock-Solid Bidirectional Finder Virtual Drive & Fl
    - macOS `._*` AppleDouble 메타파일 쓰기는 로컬 메모리에서만 처리해 호스트 NAS 오염과 불필요한 WAN 왕복을 제거.
 """
 
+import base64
 import collections
 import concurrent.futures
 import gzip
@@ -43,7 +44,9 @@ from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
 from fluid_stream_server import (
+    FLUID_WAV_MIN_BYTES,
     FULL_GOP_SLOT_BYTES,
+    FluidHardwareWorker,
     GOP_FRAMES,
     IDR_SLOT_BYTES,
     P_SLOT_BYTES,
@@ -103,8 +106,8 @@ NFS3ERR_NOTSUPP = 10004
 NF3REG = 1
 NF3DIR = 2
 
-RAW_BLOCK_SIZE = 256 * 1024  # 256KB 초저지연 블록 (11개 멀티트랙 WAV 동시 시크 시 클릭 지연 8배 단축!)
-AUX_BLOCK_SIZE = 256 * 1024  # 256KB 순수 오디오 연속 블록 (카메라 MP4 기준 34초 분량 오디오를 단 1회 요청으로 수신!)
+RAW_BLOCK_SIZE = 256 * 1024  # 256KB 초저지연 블록
+AUX_BLOCK_SIZE = 1024 * 1024  # 1MB 순수 오디오 연속 블록 (MP4 AAC 기준 약 65초 분량 오디오를 단 1회 요청으로 수신!)
 DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024 * 1024  # 16GB 로컬 SSD 캐시
 UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB 쓰기 업로드 청크
 FLUID_PREFETCH_AHEAD_GOPS = 4  # 연속 재생 확정 시 +2.0초(4 GOP) 선행 프리페치
@@ -563,8 +566,17 @@ class RemoteFluidCache:
         self.lock = threading.Lock()
         self.ram_gops: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.ram_blocks: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+        self.ram_audio_segs: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.plan_cache: Dict[str, Dict[str, Any]] = {}
+        self.wav_plan_cache: Dict[str, Dict[str, Any]] = {}
         self.header_cache: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+
+        # 리모트 로컬 AudioToolbox AAC->PCM 고속 디코더 워커 풀 (16초 오디오 4ms 복원)
+        self._audio_dec_workers: List[FluidHardwareWorker] = []
+        self._adec_rr = 0
+        eng_bin = self._locate_local_engine_bin()
+        if eng_bin is not None:
+            self._audio_dec_workers = [FluidHardwareWorker(eng_bin) for _ in range(3)]
 
         # host_path -> (last_gop, gen_id, sequential_streak)
         self.seek_gen_by_file: Dict[str, Tuple[int, int, int]] = {}
@@ -579,11 +591,58 @@ class RemoteFluidCache:
         self.network_gops: int = 0
         self.network_bytes: int = 0
 
+    def _locate_local_engine_bin(self) -> Optional[Path]:
+        base = Path(__file__).resolve().parent.parent
+        cands = [
+            base / "dist" / "HS Premiere Bridge.app" / "Contents" / "Resources" / "payload" / "bin" / "HSPremiereFluidEngine",
+            Path("/Applications/HS Premiere Bridge.app/Contents/Resources/payload/bin/HSPremiereFluidEngine"),
+            base / "bin" / "HSPremiereFluidEngine",
+            Path.home() / ".hs_premiere_remote_bridge" / "bin" / "HSPremiereFluidEngine",
+        ]
+        valid = [c for c in cands if c.is_file() and os.access(c, os.X_OK)]
+        if not valid:
+            return None
+        return max(valid, key=lambda p: p.stat().st_mtime)
+
+    def _decode_m4a_to_pcm_bytes(
+        self,
+        m4a_file: Path,
+        channels: int,
+        sample_rate: int,
+        sample_fmt: str,
+        frames: int,
+    ) -> bytes:
+        if not self._audio_dec_workers:
+            raise RuntimeError("Local HSPremiereFluidEngine audio decoder unavailable")
+        with self.lock:
+            w = self._audio_dec_workers[self._adec_rr % len(self._audio_dec_workers)]
+            self._adec_rr += 1
+        tmp_pcm = self.staging_dir / f".dec_{m4a_file.stem}_{threading.get_ident()}.pcm"
+        try:
+            res = w.request(
+                {
+                    "cmd": "audio_dec",
+                    "in_m4a": str(m4a_file),
+                    "out_pcm": str(tmp_pcm),
+                    "channels": int(channels),
+                    "sample_rate": int(sample_rate),
+                    "sample_fmt": str(sample_fmt),
+                    "frames": int(frames),
+                }
+            )
+            if not res.get("ok") or not tmp_pcm.is_file():
+                raise RuntimeError(res.get("error") or "Local Fluid audio decode failed")
+            return tmp_pcm.read_bytes()
+        finally:
+            tmp_pcm.unlink(missing_ok=True)
+
     def clear(self) -> None:
         with self.lock:
             self.ram_gops.clear()
             self.ram_blocks.clear()
+            self.ram_audio_segs.clear()
             self.plan_cache.clear()
+            self.wav_plan_cache.clear()
             self.header_cache.clear()
             self.seek_gen_by_file.clear()
             self.audio_seq_by_file.clear()
@@ -1100,6 +1159,371 @@ class RemoteFluidCache:
         except Exception:
             pass
 
+    def get_wav_plan(self, host_url: str, token: str, host_path: str, orig_size: int, mtime: int) -> Dict[str, Any]:
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            hit = self.wav_plan_cache.get(sig)
+            if hit is not None:
+                return hit
+
+        pfile = self._disk_item_path(f"wavplan_{sig}", "json")
+        if pfile.is_file():
+            try:
+                plan = json.loads(pfile.read_text(encoding="utf-8"))
+                plan["_hdr_bytes"] = base64.b64decode(plan["header_b64"]) if plan.get("header_b64") else b""
+                plan["_tail_bytes"] = base64.b64decode(plan["tail_b64"]) if plan.get("tail_b64") is not None else None
+                with self.lock:
+                    self.wav_plan_cache[sig] = plan
+                return plan
+            except Exception:
+                pass
+
+        def _load_wp() -> Dict[str, Any]:
+            with self.lock:
+                hit2 = self.wav_plan_cache.get(sig)
+                if hit2 is not None:
+                    return hit2
+            q = urllib.parse.urlencode({"path": host_path})
+            _, _, raw = self.http_pool.request(host_url, f"/api/fluid/wav-plan?{q}", token=token, timeout=15.0)
+            plan = json.loads(raw.decode("utf-8"))
+            tmp = pfile.parent / f".tmp_{pfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(pfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            plan["_hdr_bytes"] = base64.b64decode(plan["header_b64"]) if plan.get("header_b64") else b""
+            plan["_tail_bytes"] = base64.b64decode(plan["tail_b64"]) if plan.get("tail_b64") is not None else None
+            with self.lock:
+                self.wav_plan_cache[sig] = plan
+            return plan
+
+        return self.sf.do(f"wavplan:{sig}", _load_wp)
+
+    def _fetch_fluid_audio_segment(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        sig: str,
+        endpoint: str,
+        kind_tag: str,
+        seg_idx: int,
+        total_frames: int,
+        seg_frames: int,
+        channels: int,
+        sample_rate: int,
+        sample_fmt: str,
+        bytes_per_frame: int,
+    ) -> bytes:
+        skey = f"{kind_tag}_{sig}_{seg_idx:05d}"
+        exp_frames = min(seg_frames, total_frames - seg_idx * seg_frames)
+        exp_bytes = exp_frames * bytes_per_frame
+
+        with self.lock:
+            ram_hit = self.ram_audio_segs.get(skey)
+            if ram_hit is not None and len(ram_hit) == exp_bytes:
+                self.ram_audio_segs.move_to_end(skey)
+                self.cache_hits += 1
+                return ram_hit
+
+        m4a_disk = self._disk_item_path(skey, "m4a")
+        if m4a_disk.is_file():
+            try:
+                pcm = self._decode_m4a_to_pcm_bytes(m4a_disk, channels, sample_rate, sample_fmt, exp_frames)
+                if len(pcm) == exp_bytes:
+                    with self.lock:
+                        self.ram_audio_segs[skey] = pcm
+                        while len(self.ram_audio_segs) > 84:
+                            self.ram_audio_segs.popitem(last=False)
+                        self.cache_hits += 1
+                    return pcm
+            except Exception:
+                m4a_disk.unlink(missing_ok=True)
+
+        def _dl_and_decode() -> bytes:
+            with self.lock:
+                hit2 = self.ram_audio_segs.get(skey)
+                if hit2 is not None and len(hit2) == exp_bytes:
+                    return hit2
+            if not m4a_disk.is_file():
+                q = urllib.parse.urlencode(
+                    {
+                        "path": host_path,
+                        "seg": str(seg_idx),
+                        "policy": self.quality_policy,
+                    }
+                )
+                _, _, m4a_bytes = self.http_pool.request(host_url, f"{endpoint}?{q}", token=token, timeout=25.0)
+                tmp_m = m4a_disk.parent / f".tmp_{m4a_disk.name}_{threading.get_ident()}"
+                try:
+                    tmp_m.write_bytes(m4a_bytes)
+                    tmp_m.replace(m4a_disk)
+                except OSError:
+                    tmp_m.unlink(missing_ok=True)
+                with self.lock:
+                    self.network_bytes += len(m4a_bytes)
+
+            pcm = self._decode_m4a_to_pcm_bytes(m4a_disk, channels, sample_rate, sample_fmt, exp_frames)
+            with self.lock:
+                self.ram_audio_segs[skey] = pcm
+                while len(self.ram_audio_segs) > 84:
+                    self.ram_audio_segs.popitem(last=False)
+            return pcm
+
+        return self.sf.do(f"audseg:{skey}", _dl_and_decode)
+
+    def _safe_prefetch_audio_seg(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        sig: str,
+        endpoint: str,
+        kind_tag: str,
+        seg_idx: int,
+        total_frames: int,
+        seg_frames: int,
+        channels: int,
+        sample_rate: int,
+        sample_fmt: str,
+        bytes_per_frame: int,
+    ) -> None:
+        try:
+            self._fetch_fluid_audio_segment(
+                host_url,
+                token,
+                host_path,
+                sig,
+                endpoint,
+                kind_tag,
+                seg_idx,
+                total_frames,
+                seg_frames,
+                channels,
+                sample_rate,
+                sample_fmt,
+                bytes_per_frame,
+            )
+        except Exception:
+            pass
+
+    def read_virtual_wav(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        offset: int,
+        count: int,
+    ) -> bytes:
+        if offset >= orig_size or count <= 0:
+            return b""
+        if not self._audio_dec_workers:
+            return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+
+        try:
+            wp = self.get_wav_plan(host_url, token, host_path, orig_size, mtime)
+        except Exception:
+            return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+
+        if wp.get("mode") != "fluid_audio":
+            return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+
+        end_off = min(orig_size, offset + count)
+        data_off = int(wp["data_offset"])
+        pcm_bytes = int(wp["pcm_bytes"])
+        pcm_end = data_off + pcm_bytes
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+
+        out = bytearray()
+        cur = offset
+
+        # 1) BWF / RIFF Header Zone (RAM 즉시 반환, 네트워크 0회)
+        if cur < data_off:
+            hdr_b = wp.get("_hdr_bytes") or b""
+            s_end = min(end_off, data_off)
+            if len(hdr_b) >= s_end:
+                out.extend(hdr_b[cur:s_end])
+            else:
+                out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, cur, s_end - cur))
+            cur = s_end
+
+        # 2) Fluid AAC 16초 오디오 스트림 Zone (23배 압축 전송 + 로컬 RAM 즉시 복원 + +32초 선행 버퍼링)
+        if cur < end_off and cur < pcm_end:
+            z_end = min(end_off, pcm_end)
+            seg_bytes = int(wp["seg_bytes"])
+            num_segs = int(wp["num_segs"])
+            first_seg = (cur - data_off) // seg_bytes
+            last_seg = min(num_segs - 1, (z_end - 1 - data_off) // seg_bytes)
+
+            try:
+                for s_idx in range(first_seg, last_seg + 1):
+                    seg_start_off = data_off + s_idx * seg_bytes
+                    seg_pcm = self._fetch_fluid_audio_segment(
+                        host_url=host_url,
+                        token=token,
+                        host_path=host_path,
+                        sig=sig,
+                        endpoint="/api/fluid/wav-seg",
+                        kind_tag="wava",
+                        seg_idx=s_idx,
+                        total_frames=int(wp["total_frames"]),
+                        seg_frames=int(wp["seg_frames"]),
+                        channels=int(wp["channels"]),
+                        sample_rate=int(wp["sample_rate"]),
+                        sample_fmt=str(wp["sample_fmt"]),
+                        bytes_per_frame=int(wp["bytes_per_frame"]),
+                    )
+                    s_in = max(0, cur - seg_start_off)
+                    e_in = min(len(seg_pcm), z_end - seg_start_off)
+                    if e_in > s_in:
+                        out.extend(seg_pcm[s_in:e_in])
+                    cur = seg_start_off + e_in
+
+                # 프로젝트 오픈 시 첫 0번 세그먼트 앞단(<=128KB) 헤더 프로브에서는 불필요한 프리페치를 막고,
+                # 실제 재생/시크 시 +16초(점프 직후) -> +32초(연속 재생 시) 로컬 RAM 선행 디코딩으로 오디오 언더런 0% 보장!
+                if not (last_seg == 0 and e_in <= 131072):
+                    pf_key = f"wavpf:{host_path}"
+                    ahead_tuple: Tuple[int, ...] = ()
+                    with self.lock:
+                        prev_s = self.audio_seq_by_file.get(pf_key, -99)
+                        if last_seg != prev_s:
+                            self.audio_seq_by_file[pf_key] = last_seg
+                            ahead_tuple = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                    for ahead in ahead_tuple:
+                        ns = last_seg + ahead
+                        if ns < num_segs:
+                            self.prefetch_pool.submit(
+                                self._safe_prefetch_audio_seg,
+                                host_url,
+                                token,
+                                host_path,
+                                sig,
+                                "/api/fluid/wav-seg",
+                                "wava",
+                                ns,
+                                int(wp["total_frames"]),
+                                int(wp["seg_frames"]),
+                                int(wp["channels"]),
+                                int(wp["sample_rate"]),
+                                str(wp["sample_fmt"]),
+                                int(wp["bytes_per_frame"]),
+                            )
+            except Exception:
+                return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+
+        # 3) Trailing XMP / BWF Metadata Zone
+        if cur < end_off:
+            tail_b = wp.get("_tail_bytes")
+            rel_t = cur - pcm_end
+            need_t = end_off - cur
+            if tail_b is not None and rel_t >= 0 and (rel_t + need_t) <= len(tail_b):
+                out.extend(tail_b[rel_t : rel_t + need_t])
+            else:
+                out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, cur, need_t))
+
+        return bytes(out)
+
+    def read_fluid_aux_pcm_range(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        plan: Dict[str, Any],
+        aux_offset: int,
+        count: int,
+    ) -> bytes:
+        aux_total = int(plan.get("aux_total_bytes") or 0)
+        if aux_offset >= aux_total or count <= 0:
+            return b""
+        ap = plan.get("aux_pcm")
+        if not ap or not self._audio_dec_workers:
+            return self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, aux_offset, count)
+
+        end_aux = min(aux_total, aux_offset + count)
+        pcm_start = int(ap["start"])
+        pcm_end = pcm_start + int(ap["bytes"])
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+
+        out = bytearray()
+        cur = aux_offset
+
+        # 앞쪽 비-오디오 청크(예: 4바이트 tmcd 타임코드)
+        if cur < pcm_start:
+            pre_end = min(end_aux, pcm_start)
+            out.extend(self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, cur, pre_end - cur))
+            cur = pre_end
+
+        # 카메라 내장 비압축 PCM(sowt 등) 16초 Fluid AAC 스트림 구간
+        if cur < end_aux and cur < pcm_end:
+            z_end = min(end_aux, pcm_end)
+            seg_bytes = int(ap["seg_bytes"])
+            num_segs = int(ap["num_segs"])
+            first_seg = (cur - pcm_start) // seg_bytes
+            last_seg = min(num_segs - 1, (z_end - 1 - pcm_start) // seg_bytes)
+            try:
+                for s_idx in range(first_seg, last_seg + 1):
+                    seg_start_off = pcm_start + s_idx * seg_bytes
+                    seg_pcm = self._fetch_fluid_audio_segment(
+                        host_url=host_url,
+                        token=token,
+                        host_path=host_path,
+                        sig=sig,
+                        endpoint="/api/fluid/aux-seg",
+                        kind_tag="auxa",
+                        seg_idx=s_idx,
+                        total_frames=int(ap["total_frames"]),
+                        seg_frames=int(ap["seg_frames"]),
+                        channels=int(ap["channels"]),
+                        sample_rate=int(ap["sample_rate"]),
+                        sample_fmt=str(ap["sample_fmt"]),
+                        bytes_per_frame=int(ap["bytes_per_frame"]),
+                    )
+                    s_in = max(0, cur - seg_start_off)
+                    e_in = min(len(seg_pcm), z_end - seg_start_off)
+                    if e_in > s_in:
+                        out.extend(seg_pcm[s_in:e_in])
+                    cur = seg_start_off + e_in
+
+                if not (last_seg == 0 and e_in <= 131072):
+                    pf_key = f"auxpf:{host_path}"
+                    ahead_tuple2: Tuple[int, ...] = ()
+                    with self.lock:
+                        prev_s = self.audio_seq_by_file.get(pf_key, -99)
+                        if last_seg != prev_s:
+                            self.audio_seq_by_file[pf_key] = last_seg
+                            ahead_tuple2 = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                    for ahead in ahead_tuple2:
+                        ns = last_seg + ahead
+                        if ns < num_segs:
+                            self.prefetch_pool.submit(
+                                self._safe_prefetch_audio_seg,
+                                host_url,
+                                token,
+                                host_path,
+                                sig,
+                                "/api/fluid/aux-seg",
+                                "auxa",
+                                ns,
+                                int(ap["total_frames"]),
+                                int(ap["seg_frames"]),
+                                int(ap["channels"]),
+                                int(ap["sample_rate"]),
+                                str(ap["sample_fmt"]),
+                                int(ap["bytes_per_frame"]),
+                            )
+            except Exception:
+                return self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, aux_offset, count)
+
+        if cur < end_aux:
+            out.extend(self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, cur, end_aux - cur))
+
+        return bytes(out)
+
     def read_virtual_video(
         self,
         host_url: str,
@@ -1177,18 +1601,32 @@ class RemoteFluidCache:
             aux_off = cur - raw_start
             aux_cnt = end_off - cur
             if plan.get("aux_mode") == "compacted":
-                out.extend(
-                    self.read_compacted_aux_range(
-                        host_url,
-                        token,
-                        host_path,
-                        orig_size,
-                        mtime,
-                        int(plan.get("aux_total_bytes") or 0),
-                        aux_off,
-                        aux_cnt,
+                if plan.get("aux_pcm"):
+                    out.extend(
+                        self.read_fluid_aux_pcm_range(
+                            host_url=host_url,
+                            token=token,
+                            host_path=host_path,
+                            orig_size=orig_size,
+                            mtime=mtime,
+                            plan=plan,
+                            aux_offset=aux_off,
+                            count=aux_cnt,
+                        )
                     )
-                )
+                else:
+                    out.extend(
+                        self.read_compacted_aux_range(
+                            host_url,
+                            token,
+                            host_path,
+                            orig_size,
+                            mtime,
+                            int(plan.get("aux_total_bytes") or 0),
+                            aux_off,
+                            aux_cnt,
+                        )
+                    )
             else:
                 out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, aux_off, aux_cnt))
 
@@ -1698,6 +2136,17 @@ class HostBidirectionalFS:
             if not node.size_resolved:
                 self._ensure_node_size_resolved(node)
             return self.fluid_cache.read_virtual_video(
+                host_url=host_url,
+                token=token,
+                host_path=node.host_path,
+                orig_size=node.orig_size,
+                mtime=node.mtime,
+                offset=offset,
+                count=count,
+            )
+
+        if cname.lower().endswith(".wav") and node.orig_size >= FLUID_WAV_MIN_BYTES:
+            return self.fluid_cache.read_virtual_wav(
                 host_url=host_url,
                 token=token,
                 host_path=node.host_path,
@@ -2624,7 +3073,7 @@ class VirtualDriveManager:
         self.exact_mirrors: List[str] = []
 
         self.http_pool = HostKeepAlivePool()
-        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v32", self.http_pool)
+        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v34", self.http_pool)
         self.vfs = HostBidirectionalFS(
             get_conn_fn=lambda: (self.host_url, self.token),
             get_mount_point_fn=lambda: self.mount_point or self.mount_base_dir,

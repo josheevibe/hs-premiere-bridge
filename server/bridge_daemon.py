@@ -66,7 +66,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.3.0"
+DAEMON_VERSION = "3.4.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -325,14 +325,25 @@ def detect_installed_premiere_apps() -> List[Dict[str, Any]]:
 
 def locate_fluid_engine_binary() -> Path:
     candidates = [
-        APP_DATA_ROOT / "bin" / "HSPremiereFluidEngine",
+        SERVER_DIR.parent / "dist" / "HS Premiere Bridge.app" / "Contents" / "Resources" / "payload" / "bin" / "HSPremiereFluidEngine",
         Path("/Applications/HS Premiere Bridge.app/Contents/Resources/payload/bin/HSPremiereFluidEngine"),
         SERVER_DIR.parent / "bin" / "HSPremiereFluidEngine",
+        APP_DATA_ROOT / "bin" / "HSPremiereFluidEngine",
     ]
-    for cand in candidates:
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
-    return candidates[0]
+    valid = [c for c in candidates if c.is_file() and os.access(c, os.X_OK)]
+    if not valid:
+        return APP_DATA_ROOT / "bin" / "HSPremiereFluidEngine"
+    newest = max(valid, key=lambda p: p.stat().st_mtime)
+    dst = APP_DATA_ROOT / "bin" / "HSPremiereFluidEngine"
+    if newest != dst:
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(newest, dst)
+            os.chmod(dst, 0o755)
+            return dst
+        except Exception:
+            return newest
+    return newest
 
 
 def detect_network_addresses() -> Dict[str, List[str]]:
@@ -678,6 +689,9 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "/api/fluid/header",
                 "/api/fluid/gop",
                 "/api/fluid/aux",
+                "/api/fluid/aux-seg",
+                "/api/fluid/wav-plan",
+                "/api/fluid/wav-seg",
                 "/api/fs/stream",
                 "/api/fs/stat",
             )
@@ -1061,6 +1075,66 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                         )
                         return
                 self._send_bytes(raw_aux, extra_headers={"X-Bridge-Codec": "raw", "X-Raw-Length": str(len(raw_aux))})
+                return
+
+            if route == "/api/fluid/aux-seg":
+                raw_p = (qs.get("path") or [""])[0]
+                seg_idx = int((qs.get("seg") or ["0"])[0])
+                policy = (qs.get("policy") or [""])[0].strip()
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
+                found = resolve_existing_unicode_path(raw_p)
+                if not found or not found.is_file() or not is_allowed_host_fs_path(found):
+                    self._send_json({"error": "유효하지 않은 영상 경로입니다.", "code": "ENOENT"}, status=404)
+                    return
+                m4a_pkt, meta = self.state.fluid_host.get_encoded_aux_pcm_segment(
+                    file_path=found,
+                    seg_index=seg_idx,
+                    client_policy=policy,
+                )
+                self._send_bytes(
+                    m4a_pkt,
+                    content_type="audio/mp4",
+                    extra_headers={
+                        "X-Audio-Codec": "m4a",
+                        "X-Audio-Frames": str(meta.get("frames", 0)),
+                        "X-Fluid-Encode-Ms": str(meta.get("encode_ms", 0.0)),
+                    },
+                )
+                return
+
+            if route == "/api/fluid/wav-plan":
+                raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
+                found = resolve_existing_unicode_path(raw_p)
+                if not found or not found.is_file() or not is_allowed_host_fs_path(found):
+                    self._send_json({"error": "유효하지 않은 오디오 경로입니다.", "code": "ENOENT"}, status=404)
+                    return
+                self._send_json(self.state.fluid_host.get_wav_plan(found))
+                return
+
+            if route == "/api/fluid/wav-seg":
+                raw_p = (qs.get("path") or [""])[0]
+                seg_idx = int((qs.get("seg") or ["0"])[0])
+                policy = (qs.get("policy") or [""])[0].strip()
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
+                found = resolve_existing_unicode_path(raw_p)
+                if not found or not found.is_file() or not is_allowed_host_fs_path(found):
+                    self._send_json({"error": "유효하지 않은 오디오 경로입니다.", "code": "ENOENT"}, status=404)
+                    return
+                m4a_pkt, meta = self.state.fluid_host.get_encoded_wav_segment(
+                    file_path=found,
+                    seg_index=seg_idx,
+                    client_policy=policy,
+                )
+                self._send_bytes(
+                    m4a_pkt,
+                    content_type="audio/mp4",
+                    extra_headers={
+                        "X-Audio-Codec": "m4a",
+                        "X-Audio-Frames": str(meta.get("frames", 0)),
+                        "X-Fluid-Encode-Ms": str(meta.get("encode_ms", 0.0)),
+                    },
+                )
                 return
 
             # ---------- 호스트 파일시스템 엔드포인트 ----------

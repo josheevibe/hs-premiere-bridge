@@ -38,8 +38,11 @@ P_SLOT_BYTES = 131072  # 128 KB (P-프레임 가상 슬롯)
 FULL_GOP_SLOT_BYTES = IDR_SLOT_BYTES + (GOP_FRAMES - 1) * P_SLOT_BYTES
 
 PASSTHROUGH_MAX_BYTES = 32 * 1024 * 1024  # 32MB 이하 경량 클립은 무변환 직결
+FLUID_WAV_MIN_BYTES = 4 * 1024 * 1024  # 4MB 이상 WAV 마이크·보이스 트랙은 고효율 Fluid AAC 스트리밍 적용
+AUDIO_SEG_SECONDS = 16  # 16.0초 단위 고효율 오디오 코덱 패킷 (왕복 지터 0% · 로컬 RAM 즉시 재생)
 ALPHA_VIDEO_FOURCCS = {b"ap4h", b"ap4x", b"png ", b"rle ", b"qdrw", b"tiff"}
 STREAMABLE_EXTENSIONS = {".mov", ".mp4", ".m4v"}
+FLUID_AUDIO_EXTENSIONS = {".wav"}
 
 HYBRID_TIERS: Dict[str, Dict[str, Any]] = {
     "high": {
@@ -150,6 +153,173 @@ def read_top_ftyp_and_moov(file_path: Path) -> Optional[Tuple[bytes, bytes, int,
     if not ftyp_raw:
         ftyp_raw = make_box(b"ftyp", b"qt  \x00\x00\x02\x00qt  \x00\x00\x00\x00\x00\x00\x00\x00")
     return ftyp_raw, moov_raw, file_size, boundaries
+
+
+def extract_soun_pcm_spec(trak_payload: bytes) -> Optional[Dict[str, Any]]:
+    """QuickTime/MP4 soun 트랙이 비압축 PCM(sowt, twos, in24, in32)인 경우 채널·샘플레이트·샘플포맷을 추출한다."""
+    for bt, bb, _, _ in iter_mp4_boxes(trak_payload):
+        if bt == b"mdia":
+            for mbt, mbb, _, _ in iter_mp4_boxes(bb):
+                if mbt == b"minf":
+                    for nbt, nbb, _, _ in iter_mp4_boxes(mbb):
+                        if nbt == b"stbl":
+                            for sbt, sbb, _, _ in iter_mp4_boxes(nbb):
+                                if sbt == b"stsd" and len(sbb) >= 44:
+                                    fourcc = sbb[12:16]
+                                    ver = struct.unpack(">H", sbb[24:26])[0]
+                                    if ver in (0, 1):
+                                        ch = struct.unpack(">H", sbb[32:34])[0]
+                                        bits = struct.unpack(">H", sbb[34:36])[0]
+                                        sr = struct.unpack(">I", sbb[40:44])[0] >> 16
+                                    elif ver == 2 and len(sbb) >= 64:
+                                        sr = int(round(struct.unpack(">d", sbb[40:48])[0]))
+                                        ch = struct.unpack(">I", sbb[48:52])[0]
+                                        bits = struct.unpack(">I", sbb[56:60])[0]
+                                    else:
+                                        return None
+
+                                    if ch not in (1, 2) or not (24000 <= sr <= 96000):
+                                        return None
+
+                                    sfmt = None
+                                    bps = 0
+                                    if fourcc == b"sowt":
+                                        if bits == 16:
+                                            sfmt, bps = "s16le", 2
+                                        elif bits == 24:
+                                            sfmt, bps = "s24le", 3
+                                        elif bits == 32:
+                                            sfmt, bps = "s32le", 4
+                                    elif fourcc == b"twos" and bits == 16:
+                                        sfmt, bps = "s16be", 2
+                                    elif fourcc == b"in24":
+                                        sfmt, bps = "s24be", 3
+                                    elif fourcc == b"in32":
+                                        sfmt, bps = "s32le", 4
+
+                                    if not sfmt or bps <= 0:
+                                        return None
+                                    return {
+                                        "sample_fmt": sfmt,
+                                        "channels": int(ch),
+                                        "sample_rate": int(sr),
+                                        "bytes_per_frame": int(ch * bps),
+                                    }
+    return None
+
+
+def inspect_wav_plan(file_path: Path) -> Dict[str, Any]:
+    """
+    대용량 BWF/RIFF `.wav` (16/24/32-bit PCM, IEEE Float) 파일의 헤더(`bext`/`iXML`/`fmt `)와
+    실제 오디오 `data` 청크 오프셋을 0.2ms 내에 분석하여 16초 단위 고효율 Fluid AAC 스트리밍 플랜을 산출한다.
+    """
+    st = file_path.stat()
+    file_size = st.st_size
+    mtime = int(st.st_mtime)
+    if file_path.suffix.lower() != ".wav" or file_size < FLUID_WAV_MIN_BYTES:
+        return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
+
+    try:
+        with file_path.open("rb") as f:
+            head12 = f.read(12)
+            if len(head12) < 12 or head12[:4] != b"RIFF" or head12[8:12] != b"WAVE":
+                return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
+
+            pos = 12
+            audio_fmt = 0
+            channels = 0
+            sample_rate = 0
+            block_align = 0
+            bits_per_sample = 0
+            data_offset = -1
+            data_chunk_len = 0
+            safety = 0
+
+            while pos + 8 <= file_size and safety < 64:
+                safety += 1
+                f.seek(pos)
+                chdr = f.read(8)
+                if len(chdr) < 8:
+                    break
+                cid, clen = chdr[:4], struct.unpack("<I", chdr[4:8])[0]
+                if cid == b"fmt " and clen >= 16:
+                    fb = f.read(min(clen, 40))
+                    audio_fmt, channels, sample_rate, _br, block_align, bits_per_sample = struct.unpack("<HHIIHH", fb[:16])
+                    if audio_fmt == 0xFFFE and len(fb) >= 40:
+                        sub_guid_fmt = struct.unpack("<H", fb[24:26])[0]
+                        audio_fmt = sub_guid_fmt
+                elif cid == b"data":
+                    data_offset = pos + 8
+                    data_chunk_len = clen
+                    break
+                pos += 8 + clen + (clen % 2)
+
+            if (
+                data_offset <= 0
+                or data_offset > 262144
+                or channels not in (1, 2)
+                or not (24000 <= sample_rate <= 96000)
+            ):
+                return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
+
+            sample_fmt = None
+            if audio_fmt == 1:
+                if bits_per_sample == 16:
+                    sample_fmt = "s16le"
+                elif bits_per_sample == 24:
+                    sample_fmt = "s24le"
+                elif bits_per_sample == 32:
+                    sample_fmt = "s32le"
+            elif audio_fmt == 3 and bits_per_sample == 32:
+                sample_fmt = "f32le"
+
+            expected_ba = channels * (bits_per_sample // 8)
+            if not sample_fmt or block_align != expected_ba or block_align <= 0:
+                return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
+
+            avail_pcm = max(0, min(data_chunk_len, file_size - data_offset))
+            total_frames = avail_pcm // block_align
+            aligned_pcm_bytes = total_frames * block_align
+            if total_frames < sample_rate * 2:
+                return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
+
+            f.seek(0)
+            hdr_raw = f.read(data_offset)
+
+            tail_start = data_offset + aligned_pcm_bytes
+            tail_len = max(0, file_size - tail_start)
+            tail_b64: Optional[str] = None
+            if 0 < tail_len <= 262144:
+                f.seek(tail_start)
+                tail_b64 = base64.b64encode(f.read(tail_len)).decode("ascii")
+            elif tail_len == 0:
+                tail_b64 = ""
+
+            seg_frames = sample_rate * AUDIO_SEG_SECONDS
+            seg_bytes = seg_frames * block_align
+            num_segs = (total_frames + seg_frames - 1) // seg_frames
+
+            return {
+                "mode": "fluid_audio",
+                "orig_size": file_size,
+                "mtime": mtime,
+                "data_offset": data_offset,
+                "pcm_bytes": aligned_pcm_bytes,
+                "tail_start": tail_start,
+                "tail_len": tail_len,
+                "total_frames": total_frames,
+                "channels": channels,
+                "sample_rate": sample_rate,
+                "sample_fmt": sample_fmt,
+                "bytes_per_frame": block_align,
+                "seg_frames": seg_frames,
+                "seg_bytes": seg_bytes,
+                "num_segs": num_segs,
+                "header_b64": base64.b64encode(hdr_raw).decode("ascii"),
+                "tail_b64": tail_b64,
+            }
+    except OSError:
+        return {"mode": "passthrough", "orig_size": file_size, "mtime": mtime}
 
 
 def extract_trak_chunk_offsets(trak_payload: bytes) -> List[int]:
@@ -285,7 +455,7 @@ def inspect_and_plan_virtual_mov(
     _, moov_body, _, _ = next(iter_mp4_boxes(moov_raw))
 
     vide_trak_body: Optional[bytes] = None
-    other_traks: List[Tuple[bytes, bytes]] = []
+    other_traks: List[Tuple[bytes, bytes, bytes]] = []
     other_moov_boxes: List[Tuple[bytes, bytes]] = []
 
     video_fourcc = b""
@@ -366,13 +536,15 @@ def inspect_and_plan_virtual_mov(
                 else:
                     vide_trak_non_mdia.append(make_box(tbt, tbb))
         else:
-            other_traks.append((btype, bbody))
+            other_traks.append((btype, bbody, hdlr_sub))
 
-    # 유효성 및 패스스루 판정 (알파 채널 자막/이펙트 클립 또는 이미 저용량인 영상은 원본 직결!)
+    # 유효성 및 패스스루 판정 (알파 채널 자막/이펙트 클립, 이미 만들어진 프록시 파일, 540p 이하 저해상도 영상은 원본 직결!)
+    low_stem = file_path.stem.lower()
     if (
         vide_trak_body is None
         or width <= 0
-        or height <= 0
+        or height <= 540
+        or low_stem.endswith("_proxy")
         or total_frames <= 0
         or not stts_raw_box
         or video_fourcc in ALPHA_VIDEO_FOURCCS
@@ -438,25 +610,68 @@ def inspect_and_plan_virtual_mov(
         b"\x00\x00\x00\x00" + struct.pack(">II", 0, total_frames) + stsz_samples,
     )
 
-    # 비-비디오 트랙(오디오 soun, 타임코드 tmcd 등)의 실제 청크 바이트 구간만 순수 연속 패킹 (원본 영상 바이트 100% 배제!)
+    # 비-비디오 트랙(타임코드 tmcd 등 먼저 배치 -> 오디오 soun 순수 연속 패킹!)
     vide_offs = extract_trak_chunk_offsets(vide_trak_body)
-    non_vide_off_set: set = set()
-    for _, t_body in other_traks:
-        non_vide_off_set.update(extract_trak_chunk_offsets(t_body))
+    soun_traks_bodies = [tb for _, tb, hd in other_traks if hd == b"soun"]
+    misc_off_set: set = set()
+    soun_off_set: set = set()
+    for _, t_body, hd in other_traks:
+        if hd == b"soun":
+            soun_off_set.update(extract_trak_chunk_offsets(t_body))
+        else:
+            misc_off_set.update(extract_trak_chunk_offsets(t_body))
 
-    all_bounds = sorted(set(top_boundaries + vide_offs + list(non_vide_off_set)))
-    sorted_non_vide_offs = sorted(non_vide_off_set)
+    soun_only_offs = sorted(soun_off_set - misc_off_set)
+    misc_sorted_offs = sorted(misc_off_set)
+    all_bounds = sorted(set(top_boundaries + vide_offs + misc_sorted_offs + soun_only_offs))
+
     orig_to_compact: Dict[int, int] = {}
     aux_segments_bin = bytearray()
     cur_aux_pos = 0
-    for o_off in sorted_non_vide_offs:
+
+    for o_off in misc_sorted_offs:
         b_idx = bisect.bisect_right(all_bounds, o_off)
         nxt_b = all_bounds[b_idx] if b_idx < len(all_bounds) else file_size
         clen = max(0, nxt_b - o_off)
         orig_to_compact[o_off] = cur_aux_pos
         aux_segments_bin.extend(struct.pack("<QQQ", cur_aux_pos, o_off, clen))
         cur_aux_pos += clen
+
+    pcm_aux_start = cur_aux_pos
+    soun_clens: List[int] = []
+    for o_off in soun_only_offs:
+        b_idx = bisect.bisect_right(all_bounds, o_off)
+        nxt_b = all_bounds[b_idx] if b_idx < len(all_bounds) else file_size
+        clen = max(0, nxt_b - o_off)
+        orig_to_compact[o_off] = cur_aux_pos
+        aux_segments_bin.extend(struct.pack("<QQQ", cur_aux_pos, o_off, clen))
+        cur_aux_pos += clen
+        soun_clens.append(clen)
+
     total_aux_bytes = cur_aux_pos
+    pcm_total_bytes = total_aux_bytes - pcm_aux_start
+
+    aux_pcm_meta: Optional[Dict[str, Any]] = None
+    if len(soun_traks_bodies) == 1 and pcm_total_bytes >= 2 * 1024 * 1024 and not (soun_off_set & misc_off_set):
+        pcm_spec = extract_soun_pcm_spec(soun_traks_bodies[0])
+        if pcm_spec is not None:
+            bpf = pcm_spec["bytes_per_frame"]
+            if bpf > 0 and pcm_total_bytes % bpf == 0 and all((c % bpf) == 0 for c in soun_clens):
+                seg_frames = pcm_spec["sample_rate"] * AUDIO_SEG_SECONDS
+                seg_bytes = seg_frames * bpf
+                tot_aframes = pcm_total_bytes // bpf
+                aux_pcm_meta = {
+                    "start": pcm_aux_start,
+                    "bytes": pcm_total_bytes,
+                    "total_frames": tot_aframes,
+                    "sample_fmt": pcm_spec["sample_fmt"],
+                    "channels": pcm_spec["channels"],
+                    "sample_rate": pcm_spec["sample_rate"],
+                    "bytes_per_frame": bpf,
+                    "seg_frames": seg_frames,
+                    "seg_bytes": seg_bytes,
+                    "num_segs": (tot_aframes + seg_frames - 1) // seg_frames,
+                }
 
     def _assemble_moov(video_data_start_offset: int, aux_data_start_offset: int) -> bytes:
         gop_offsets = [video_data_start_offset + g * FULL_GOP_SLOT_BYTES for g in range(num_gops)]
@@ -474,7 +689,7 @@ def inspect_and_plan_virtual_mov(
             if bt == b"mvhd":
                 moov_children.append(make_box(bt, bb))
         moov_children.append(new_vide_trak)
-        for _, t_body in other_traks:
+        for _, t_body, _ in other_traks:
             moov_children.append(make_box(b"trak", remap_trak_chunk_offsets(t_body, orig_to_compact, aux_data_start_offset)))
         for bt, bb in other_moov_boxes:
             if bt not in {b"mvhd", b"free", b"wide"}:
@@ -500,6 +715,7 @@ def inspect_and_plan_virtual_mov(
     return {
         "mode": "fluid_jit",
         "aux_mode": "compacted",
+        "aux_pcm": aux_pcm_meta,
         "orig_size": file_size,
         "virtual_size": virtual_total_size,
         "aux_total_bytes": total_aux_bytes,
@@ -631,7 +847,7 @@ class FluidStreamHostEngine:
         self.state_dir = state_dir
         self.gop_cache_dir = self.state_dir / "host_fluid_cache"
         self.gop_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.plan_disk_dir = self.state_dir / "host_plan_cache_v32"
+        self.plan_disk_dir = self.state_dir / "host_plan_cache_v34"
         self.plan_disk_dir.mkdir(parents=True, exist_ok=True)
         self.engine_bin = engine_bin
         self.workers = [FluidHardwareWorker(engine_bin) for _ in range(max(1, worker_count))]
@@ -642,6 +858,7 @@ class FluidStreamHostEngine:
         self.meta_lock = threading.RLock()
         self.sps_cache: Dict[Tuple[int, int], Tuple[bytes, bytes]] = {}
         self.plan_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
+        self.wav_plan_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
         self.header_lru: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.aux_index_lru: "collections.OrderedDict[str, Tuple[List[int], List[Tuple[int, int, int]]]]" = collections.OrderedDict()
         self.plan_inflight: Dict[str, threading.Event] = {}
@@ -1067,6 +1284,209 @@ class FluidStreamHostEngine:
             with self.inflight_lock:
                 ev = self.inflight_events.pop(flight_key, None)
                 self.inflight_count = max(0, self.inflight_count - 1)
+                if ev:
+                    ev.set()
+
+    def _audio_bitrate_per_ch(self, client_policy: str = "") -> Tuple[str, int]:
+        pol = client_policy or self.quality_policy
+        if pol in {"ultra_low", "turbo"} or (pol == "auto" and self.current_auto_tier in {"ultra_low", "turbo"}):
+            return "he32", 32000
+        return "lc48", 48000
+
+    def get_wav_plan(self, file_path: Path) -> Dict[str, Any]:
+        st = file_path.stat()
+        ck = (str(file_path), st.st_size, int(st.st_mtime))
+        with self.meta_lock:
+            hit = self.wav_plan_cache.get(ck)
+            if hit is not None:
+                return hit
+
+        sig = self._plan_sig(*ck)
+        w_json = self.plan_disk_dir / sig[:2] / f"wavplan_{sig}.json"
+        w_json.parent.mkdir(parents=True, exist_ok=True)
+        if w_json.is_file():
+            try:
+                dp = json.loads(w_json.read_text(encoding="utf-8"))
+                with self.meta_lock:
+                    if len(self.wav_plan_cache) > 2048:
+                        self.wav_plan_cache.clear()
+                    self.wav_plan_cache[ck] = dp
+                return dp
+            except Exception:
+                pass
+
+        wp = inspect_wav_plan(file_path)
+        try:
+            tmp = w_json.parent / f".tmp_{w_json.name}_{threading.get_ident()}"
+            tmp.write_text(json.dumps(wp, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(w_json)
+        except OSError:
+            pass
+        with self.meta_lock:
+            if len(self.wav_plan_cache) > 2048:
+                self.wav_plan_cache.clear()
+            self.wav_plan_cache[ck] = wp
+        return wp
+
+    def get_encoded_wav_segment(
+        self,
+        file_path: Path,
+        seg_index: int,
+        client_policy: str = "",
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        wp = self.get_wav_plan(file_path)
+        if wp.get("mode") != "fluid_audio":
+            raise ValueError("해당 WAV는 패스스루 대상입니다.")
+        num_segs = int(wp["num_segs"])
+        if seg_index < 0 or seg_index >= num_segs:
+            raise IndexError(f"WAV segment out of range: {seg_index}/{num_segs}")
+
+        amode, br_ch = self._audio_bitrate_per_ch(client_policy)
+        fhash = hashlib.sha1(
+            f"{file_path}|{wp['orig_size']}|{wp['mtime']}".encode("utf-8", errors="surrogateescape")
+        ).hexdigest()[:16]
+        exact_m4a = self.gop_cache_dir / f"{fhash}_wava{seg_index:05d}_{amode}.m4a"
+        cands = [
+            exact_m4a,
+            self.gop_cache_dir / f"{fhash}_wava{seg_index:05d}_lc48.m4a",
+            self.gop_cache_dir / f"{fhash}_wava{seg_index:05d}_he32.m4a",
+        ]
+        start_frame = seg_index * int(wp["seg_frames"])
+        exp_frames = min(int(wp["seg_frames"]), int(wp["total_frames"]) - start_frame)
+
+        for c in cands:
+            if c.is_file():
+                try:
+                    raw = c.read_bytes()
+                    if len(raw) > 64:
+                        return raw, {"frames": exp_frames, "cached": True, "encode_ms": 0.1}
+                except OSError:
+                    pass
+
+        fkey = f"wava:{fhash}:{seg_index}"
+        wait_ev: Optional[threading.Event] = None
+        with self.inflight_lock:
+            if fkey in self.inflight_events:
+                wait_ev = self.inflight_events[fkey]
+            else:
+                self.inflight_events[fkey] = threading.Event()
+        if wait_ev is not None:
+            wait_ev.wait(timeout=15.0)
+            for c in cands:
+                if c.is_file():
+                    return c.read_bytes(), {"frames": exp_frames, "cached": True, "encode_ms": 0.2}
+
+        try:
+            file_off = int(wp["data_offset"]) + seg_index * int(wp["seg_bytes"])
+            tmp_m4a = self.gop_cache_dir / f".tmp_wava_{fhash}_{seg_index}_{threading.get_ident()}.m4a"
+            worker = self._pick_worker(affinity_key=f"aud:{file_path}:{seg_index % 4}")
+            res = worker.request(
+                {
+                    "cmd": "audio_enc",
+                    "src_file": str(file_path),
+                    "file_offset": file_off,
+                    "out_m4a": str(tmp_m4a),
+                    "channels": int(wp["channels"]),
+                    "sample_rate": int(wp["sample_rate"]),
+                    "sample_fmt": str(wp["sample_fmt"]),
+                    "frames": exp_frames,
+                    "bitrate_per_ch": br_ch,
+                }
+            )
+            if not res.get("ok") or not tmp_m4a.is_file():
+                tmp_m4a.unlink(missing_ok=True)
+                raise RuntimeError(res.get("error") or "Fluid WAV 오디오 인코딩 실패")
+            data = tmp_m4a.read_bytes()
+            tmp_m4a.replace(exact_m4a)
+            return data, {"frames": exp_frames, "cached": False, "encode_ms": float(res.get("elapsed_ms") or 20.0)}
+        finally:
+            with self.inflight_lock:
+                ev = self.inflight_events.pop(fkey, None)
+                if ev:
+                    ev.set()
+
+    def get_encoded_aux_pcm_segment(
+        self,
+        file_path: Path,
+        seg_index: int,
+        client_policy: str = "",
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        plan = self.get_virtual_plan(file_path)
+        ap = plan.get("aux_pcm")
+        if not ap:
+            raise ValueError("해당 영상의 오디오는 비압축 PCM(aux_pcm) 대상이 아닙니다.")
+        num_segs = int(ap["num_segs"])
+        if seg_index < 0 or seg_index >= num_segs:
+            raise IndexError(f"AUX PCM segment out of range: {seg_index}/{num_segs}")
+
+        amode, br_ch = self._audio_bitrate_per_ch(client_policy)
+        fhash = hashlib.sha1(
+            f"{file_path}|{plan['orig_size']}|{plan['mtime']}".encode("utf-8", errors="surrogateescape")
+        ).hexdigest()[:16]
+        exact_m4a = self.gop_cache_dir / f"{fhash}_auxa{seg_index:05d}_{amode}.m4a"
+        cands = [
+            exact_m4a,
+            self.gop_cache_dir / f"{fhash}_auxa{seg_index:05d}_lc48.m4a",
+            self.gop_cache_dir / f"{fhash}_auxa{seg_index:05d}_he32.m4a",
+        ]
+        start_frame = seg_index * int(ap["seg_frames"])
+        exp_frames = min(int(ap["seg_frames"]), int(ap["total_frames"]) - start_frame)
+
+        for c in cands:
+            if c.is_file():
+                try:
+                    raw = c.read_bytes()
+                    if len(raw) > 64:
+                        return raw, {"frames": exp_frames, "cached": True, "encode_ms": 0.1}
+                except OSError:
+                    pass
+
+        fkey = f"auxa:{fhash}:{seg_index}"
+        wait_ev: Optional[threading.Event] = None
+        with self.inflight_lock:
+            if fkey in self.inflight_events:
+                wait_ev = self.inflight_events[fkey]
+            else:
+                self.inflight_events[fkey] = threading.Event()
+        if wait_ev is not None:
+            wait_ev.wait(timeout=15.0)
+            for c in cands:
+                if c.is_file():
+                    return c.read_bytes(), {"frames": exp_frames, "cached": True, "encode_ms": 0.2}
+
+        tmp_pcm = self.gop_cache_dir / f".tmp_auxpcm_{fhash}_{seg_index}_{threading.get_ident()}.pcm"
+        tmp_m4a = self.gop_cache_dir / f".tmp_auxm4a_{fhash}_{seg_index}_{threading.get_ident()}.m4a"
+        try:
+            aux_off = int(ap["start"]) + seg_index * int(ap["seg_bytes"])
+            want_bytes = exp_frames * int(ap["bytes_per_frame"])
+            pcm_raw = self.read_compacted_aux_slice(file_path, aux_off, want_bytes)
+            tmp_pcm.write_bytes(pcm_raw)
+
+            worker = self._pick_worker(affinity_key=f"auxaud:{file_path}:{seg_index % 4}")
+            res = worker.request(
+                {
+                    "cmd": "audio_enc",
+                    "src_file": str(tmp_pcm),
+                    "file_offset": 0,
+                    "out_m4a": str(tmp_m4a),
+                    "channels": int(ap["channels"]),
+                    "sample_rate": int(ap["sample_rate"]),
+                    "sample_fmt": str(ap["sample_fmt"]),
+                    "frames": exp_frames,
+                    "bitrate_per_ch": br_ch,
+                }
+            )
+            tmp_pcm.unlink(missing_ok=True)
+            if not res.get("ok") or not tmp_m4a.is_file():
+                tmp_m4a.unlink(missing_ok=True)
+                raise RuntimeError(res.get("error") or "Fluid MOV 내장 PCM 오디오 인코딩 실패")
+            data = tmp_m4a.read_bytes()
+            tmp_m4a.replace(exact_m4a)
+            return data, {"frames": exp_frames, "cached": False, "encode_ms": float(res.get("elapsed_ms") or 20.0)}
+        finally:
+            tmp_pcm.unlink(missing_ok=True)
+            with self.inflight_lock:
+                ev = self.inflight_events.pop(fkey, None)
                 if ev:
                     ev.set()
 

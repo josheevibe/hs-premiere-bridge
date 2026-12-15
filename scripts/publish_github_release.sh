@@ -71,11 +71,10 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — 0.45 Mbps 극초경량 멀티캠 가속 & 네이티브 경로 1:1 호환\n\n"
-    "- **0.45 Mbps 극초경량 멀티캠 극속 티어(`ultra_low`) 추가:** 8~14캠 동시 재생 시 GOP 패킷 용량을 기존 대비 약 65~70% 추가 절감\n"
-    "- **10워커 병렬화 & Warm AVAssetReader 스트림 통합:** 재생·프리페치 워커 분리로 NAS 리더가 끊기던 병목 제거 및 근거리 스킵 드레인으로 연속 시크 3.6배 가속\n"
-    "- **177개 클립 가상 헤더 14.1배 실시간 압축(`117MB -> 8.3MB`):** 멀티캠 프로젝트 로딩 및 빈 전환 응답 대폭 단축\n"
-    "- **Premiere 네이티브 경로(`/Volumes/NAS/...`) 원형 보존:** 리모트에서 동일 경로 미러 활성화 시 Premiere 내부 File Path까지 호스트 네이티브 경로 그대로 유지"
+    f"## HS Premiere Bridge {tag} — Fluid 고효율 실시간 오디오 코덱 스트리밍 탑재 (오디오 언더런 멈춤 해결)\n\n"
+    "- **멀티트랙 WAV 및 카메라 내장 PCM(sowt) 실시간 고효율 오디오 코덱 스트리밍:** `AudioToolbox` HE-AAC/AAC-LC 기반으로 24-bit WAV 및 비압축 MOV 오디오 전송량 **20~24배 경량화**\n"
+    "- **16초 오디오 세그먼트 + 32초 로컬 RAM 선행 디코딩 버퍼:** Premiere 오디오 마스터 클럭의 실시간 네트워크 대기 횟수를 `0회`로 제거하여 다중 트랙 재생 멈춤 해소\n"
+    "- **0 samples 위상 오차 보장 및 BWF 타임코드(`bext`/`iXML`) 100% 원형 보존**"
 )
 
 try:

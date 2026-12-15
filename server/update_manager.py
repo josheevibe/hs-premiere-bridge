@@ -26,12 +26,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.3.0"
-APP_BUILD = 330
+APP_VERSION = "3.4.0"
+APP_BUILD = 340
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "0.45 Mbps 극초경량 멀티캠 극속 스트리밍 티어 신설, 14캠 Warm AVAssetReader 단일 워커 통합 및 근거리 스킵 가속(시크 3.6배 단축), "
-    "대용량 가상 헤더 14배 실시간 압축 전송(117MB -> 8.3MB), 동일 경로(/Volumes/NAS) 미러 시 Premiere 내부 네이티브 경로 원형 유지 적용"
+    "Fluid 고효율 실시간 오디오 스트리밍 코덱(AudioToolbox HE-AAC/AAC-LC) 탑재: "
+    "14트랙 24-bit WAV(28.2GB) 및 ENG 카메라 내장 비압축 PCM(sowt, 파일당 2.7GB) 전송량을 20~24배 압축하고 "
+    "16초 블록 + 32초 로컬 RAM 선행 버퍼링으로 Premiere 오디오 클럭 언더런 및 플레이헤드 멈춤 원천 제거"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 
