@@ -1,11 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <ExtensionManifest Version="6.0"
   ExtensionBundleId="com.hs.premiere.remotebridge"
-  ExtensionBundleVersion="3.2.0"
+  ExtensionBundleVersion="3.2.1"
   ExtensionBundleName="HS Premiere Remote Bridge"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
-    <Extension Id="com.hs.premiere.remotebridge.panel" Version="3.2.0" />
+    <Extension Id="com.hs.premiere.remotebridge.panel" Version="3.2.1" />
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>

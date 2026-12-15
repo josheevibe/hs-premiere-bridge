@@ -71,9 +71,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>3.2.0</string>
+  <string>3.2.1</string>
   <key>CFBundleVersion</key>
-  <string>320</string>
+  <string>321</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
@@ -108,7 +108,7 @@ fi
 cp -R "$PROJECT_ROOT/cep-extension/"* "$PAYLOAD_DIR/cep-extension/"
 cp -f "$PROJECT_ROOT/cep-extension/.debug" "$PAYLOAD_DIR/cep-extension/.debug"
 
-/usr/bin/codesign --force --deep --identifier "${BUNDLE_ID}" --sign - "$APP_BUNDLE"
+/usr/bin/codesign --force --deep --identifier "${BUNDLE_ID}" -r="designated => identifier \"${BUNDLE_ID}\"" --sign - "$APP_BUNDLE"
 
 echo "[6/6] 드래그 앤 드롭 설치용 DMG 패키징 중..."
 DMG_STAGING="$DIST_DIR/dmg_staging"

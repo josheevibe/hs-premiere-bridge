@@ -1211,6 +1211,7 @@ class HostBidirectionalFS:
         self.fh_to_node: Dict[bytes, VirtualNode] = {}
         self.vpath_to_node: Dict[str, VirtualNode] = {}
         self.dir_cache: Dict[str, Tuple[float, List[VirtualNode]]] = {}
+        self.dir_error_until: Dict[str, Tuple[float, Exception]] = {}
         self._roots_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 
         self.write_buffers: Dict[bytes, Tuple[Path, bool]] = {}
@@ -1229,6 +1230,7 @@ class HostBidirectionalFS:
     def reset_caches(self) -> None:
         with self.lock:
             self.dir_cache.clear()
+            self.dir_error_until.clear()
             self.prproj_read_cache.clear()
             self.ephemeral_apple_double.clear()
             self.ephemeral_bytes.clear()
@@ -1435,6 +1437,9 @@ class HostBidirectionalFS:
                 cached = self.dir_cache.get(vp)
                 if cached and (now - cached[0]) < DIR_CACHE_TTL_SEC:
                     return cached[1]
+                err_cached = self.dir_error_until.get(vp)
+                if err_cached and now < err_cached[0]:
+                    raise err_cached[1]
 
         def _fetch_dir() -> List[VirtualNode]:
             with self.lock:
@@ -1469,7 +1474,12 @@ class HostBidirectionalFS:
             else:
                 target_hp = dir_node.host_path or vp
                 q = urllib.parse.urlencode({"path": target_hp})
-                listing = self._host_json(f"/api/fs/list?{q}", timeout=18.0)
+                try:
+                    listing = self._host_json(f"/api/fs/list?{q}", timeout=12.0)
+                except Exception as exc:
+                    with self.lock:
+                        self.dir_error_until[vp] = (time.time() + 10.0, exc)
+                    raise
                 for ent in listing.get("entries", []):
                     ename = ent.get("name", "")
                     if not ename or ename in {".", ".."}:
@@ -1515,6 +1525,7 @@ class HostBidirectionalFS:
                     )
 
             with self.lock:
+                self.dir_error_until.pop(vp, None)
                 self.dir_cache[vp] = (time.time(), children)
             return children
 

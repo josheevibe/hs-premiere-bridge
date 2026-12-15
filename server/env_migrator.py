@@ -161,11 +161,69 @@ def safe_is_file(p: Path) -> bool:
         return False
 
 
+_DOCS_TCC_LOCK = threading.Lock()
+_DOCS_TCC_STATE: Dict[str, Any] = {
+    "status": "unknown",  # "unknown" | "allowed" | "blocked"
+    "checked_at": 0.0,
+    "probe_thread": None,
+}
+
+
+def _is_documents_dir_accessible(home_dir: Path) -> bool:
+    """백그라운드 상태 폴링이 ~/Documents 권한 확인을 반복 호출해 macOS tccd를 적체시키지 않도록 단일 스레드 서킷 브레이커로 보호."""
+    docs_dir = home_dir / "Documents"
+    now = time.time()
+    with _DOCS_TCC_LOCK:
+        st = _DOCS_TCC_STATE["status"]
+        age = now - float(_DOCS_TCC_STATE["checked_at"])
+        pt = _DOCS_TCC_STATE["probe_thread"]
+        if st == "allowed" and age < 45.0:
+            return True
+        if st == "blocked" and age < 25.0:
+            return False
+        if pt is not None and pt.is_alive():
+            return False
+
+        ev = threading.Event()
+        res_box = [False]
+
+        def _probe() -> None:
+            try:
+                if os.path.isdir(docs_dir):
+                    os.listdir(docs_dir)
+                    res_box[0] = True
+            except OSError:
+                res_box[0] = False
+            finally:
+                with _DOCS_TCC_LOCK:
+                    _DOCS_TCC_STATE["status"] = "allowed" if res_box[0] else "blocked"
+                    _DOCS_TCC_STATE["checked_at"] = time.time()
+                ev.set()
+
+        t = threading.Thread(target=_probe, daemon=True)
+        _DOCS_TCC_STATE["probe_thread"] = t
+        _DOCS_TCC_STATE["status"] = "blocked"
+        _DOCS_TCC_STATE["checked_at"] = now
+        t.start()
+
+    if not ev.wait(timeout=1.0):
+        return False
+    return bool(res_box[0])
+
+
+def reset_documents_tcc_cache() -> None:
+    with _DOCS_TCC_LOCK:
+        _DOCS_TCC_STATE["status"] = "unknown"
+        _DOCS_TCC_STATE["checked_at"] = 0.0
+
+
 def detect_premiere_profile_dirs(home: Optional[Path] = None) -> List[Tuple[str, Path]]:
     """~/Documents/Adobe/Premiere Pro/<버전>/Profile-<계정> 디렉토리를 최신 버전순으로 탐색."""
     home_dir = home or Path.home()
-    base = home_dir / "Documents" / "Adobe" / "Premiere Pro"
     results: List[Tuple[str, Path]] = []
+    if not _is_documents_dir_accessible(home_dir):
+        return results
+    base = home_dir / "Documents" / "Adobe" / "Premiere Pro"
     if not safe_is_dir(base):
         return results
 
@@ -187,8 +245,10 @@ def detect_premiere_profile_dirs(home: Optional[Path] = None) -> List[Tuple[str,
 def detect_ame_preset_dirs(home: Optional[Path] = None) -> List[Tuple[str, Path]]:
     """~/Documents/Adobe/Adobe Media Encoder/<버전>/Presets 탐색."""
     home_dir = home or Path.home()
-    base = home_dir / "Documents" / "Adobe" / "Adobe Media Encoder"
     results: List[Tuple[str, Path]] = []
+    if not _is_documents_dir_accessible(home_dir):
+        return results
+    base = home_dir / "Documents" / "Adobe" / "Adobe Media Encoder"
     if not safe_is_dir(base):
         return results
 

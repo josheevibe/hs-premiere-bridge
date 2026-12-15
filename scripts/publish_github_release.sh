@@ -71,11 +71,11 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — Fluid 실시간 스트리밍 안정화 및 원클릭 자동 업데이트\n\n"
-    "- **상용 앱 방식 원클릭 자동 업데이트 탑재:** GitHub Releases(`josheevibe/hs-premiere-bridge`) 및 호스트 본체 P2P 자동 감지·설치·재실행 지원\n"
-    "- **가상 드라이브 파일 크기 불변성 보장:** 디렉토리 캐시 갱신 시 가상 영상 크기가 초기화되던 문제를 해결하여 커널 버퍼 초기화 및 오디오 끊김 차단\n"
-    "- **HTTP/1.1 Keep-Alive 풀 + 전 계층 Singleflight 병합:** 동시 오디오·파형·헤더 중복 다운로드를 단 1회 요청으로 병합\n"
-    "- **순차 재생 스마트 프리페치 및 Spotlight 백그라운드 인덱싱 차단**"
+    f"## HS Premiere Bridge {tag} — 호스트 무응답(tccd 적체) 원천 차단 및 실시간 스트리밍 안정화\n\n"
+    "- **호스트 macOS tccd 적체 및 앱 먹통 해결:** 단일 스레드 TCC 서킷 브레이커(`HostTCCDomainGuard`) 및 비동기 백그라운드 권한 감지로 시스템 먹통 원천 차단\n"
+    "- **고정 서명 식별자(`designated => identifier`) 적용:** 버전 업데이트 후에도 사용자가 허용한 NAS·데스크탑·문서 폴더 접근 권한 영구 유지\n"
+    "- **고동시성 TCP 백로그(`listen(256)`) 및 Keep-Alive 타임아웃 적용:** 멀티캠 동시 접속 시 연결 리셋(`Errno 54`) 및 유휴 소켓 누수 차단\n"
+    "- **카메라 MP4/MOV 순수 오디오 패킹(160배 대역폭 절감) 및 11트랙 WAV 256KB 초저지연 시크 포함**"
 )
 
 try:

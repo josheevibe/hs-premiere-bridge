@@ -21,6 +21,7 @@ import mimetypes
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -55,6 +56,7 @@ from auth_manager import (
 from env_migrator import (
     EnvironmentMigrator,
     pack_bundle_to_temp_zip,
+    reset_documents_tcc_cache,
     safe_is_dir,
     safe_is_file,
     urlopen_with_macos_certs,
@@ -64,7 +66,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.2.0"
+DAEMON_VERSION = "3.2.1"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -83,22 +85,218 @@ def format_bytes(size: int) -> str:
     return f"{val:.1f} TB"
 
 
-def has_full_disk_access() -> bool:
-    """macOS 권한 확인 팝업을 띄우지 않고 현재 프로세스의 '전체 디스크 접근 권한(Full Disk Access)' 여부를 즉시 판별."""
+def _probe_full_disk_access_raw() -> bool:
+    """macOS 권한 확인 팝업을 띄우지 않고 현재 프로세스의 '전체 디스크 접근 권한(Full Disk Access)' 여부를 판별."""
     for probe in (
         Path.home() / "Library" / "Application Support" / "com.apple.TCC" / "TCC.db",
         Path("/Library/Application Support/com.apple.TCC/TCC.db"),
     ):
         try:
             if probe.exists():
-                with probe.open("rb") as f:
-                    f.read(16)
+                fd = os.open(str(probe), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+                try:
+                    os.read(fd, 16)
+                finally:
+                    os.close(fd)
                 return True
         except PermissionError:
             return False
         except OSError:
             continue
     return False
+
+
+_FDA_CACHE_LOCK = threading.Lock()
+_FDA_CACHE_STATE: Dict[str, Any] = {
+    "value": False,
+    "checked_at": 0.0,
+    "probe_thread": None,
+}
+
+
+def has_full_disk_access(force_wait: bool = False) -> bool:
+    """HTTP 상태 폴링이 TCC.db 접근으로 블로킹되지 않도록 단일 스레드 백그라운드 캐시(15초 TTL)로 보호."""
+    now = time.time()
+    ev_to_wait: Optional[threading.Event] = None
+    with _FDA_CACHE_LOCK:
+        val = bool(_FDA_CACHE_STATE["value"])
+        checked_at = float(_FDA_CACHE_STATE["checked_at"])
+        pt = _FDA_CACHE_STATE["probe_thread"]
+        if not force_wait and checked_at > 0.0 and (now - checked_at) < 15.0:
+            return val
+        if pt is not None and pt.is_alive():
+            return val
+
+        ev = threading.Event()
+        ev_to_wait = ev
+
+        def _worker() -> None:
+            res = _probe_full_disk_access_raw()
+            with _FDA_CACHE_LOCK:
+                _FDA_CACHE_STATE["value"] = res
+                _FDA_CACHE_STATE["checked_at"] = time.time()
+            ev.set()
+
+        t = threading.Thread(target=_worker, daemon=True, name="fda_single_probe")
+        _FDA_CACHE_STATE["probe_thread"] = t
+        if checked_at == 0.0:
+            _FDA_CACHE_STATE["checked_at"] = now
+        t.start()
+
+    if ev_to_wait is not None and (force_wait or checked_at == 0.0):
+        ev_to_wait.wait(timeout=0.8)
+    with _FDA_CACHE_LOCK:
+        return bool(_FDA_CACHE_STATE["value"])
+
+
+class HostTCCDomainGuard:
+    """
+    macOS TCC 보호 도메인(/Volumes/<볼륨>, ~/Desktop, ~/Documents, ~/Downloads) 접근 시
+    권한 미허용 상태에서 opendir() 스레드가 수백 개 누적되어 시스템 tccd를 먹통으로 만드는 현상을 원천 차단하는
+    단일 스레드(Single-Flight) 서킷 브레이커.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # domain_path -> {"status": "allowed"|"blocked", "checked_at": float, "probe_thread": Thread|None}
+        self._domains: Dict[str, Dict[str, Any]] = {}
+        self._dir_scan_lock = threading.Lock()
+        self._inflight_scans: Dict[str, Tuple[threading.Event, List[Any]]] = {}
+
+    def reset(self) -> None:
+        with self._lock:
+            self._domains.clear()
+
+    def extract_domain(self, raw_path_str: str) -> Optional[str]:
+        if not raw_path_str or not raw_path_str.strip():
+            return None
+        norm = unicodedata.normalize("NFC", os.path.expanduser(raw_path_str.strip()))
+        if norm.startswith("/Volumes/"):
+            parts = [p for p in norm.split("/") if p]
+            if len(parts) >= 2:
+                vol_name = parts[1]
+                if vol_name == "Macintosh HD":
+                    return None
+                return f"/Volumes/{vol_name}"
+            return None
+
+        home_str = unicodedata.normalize("NFC", str(Path.home()))
+        for protected_sub in ("Desktop", "Documents", "Downloads"):
+            dom = f"{home_str}/{protected_sub}"
+            if norm == dom or norm.startswith(dom + "/"):
+                return dom
+        return None
+
+    def _raise_tcc_error(self, domain_path: str) -> None:
+        raise PermissionError(
+            f"호스트 맥에서 '{domain_path}' 접근 권한 허용이 필요합니다. "
+            f"호스트 본체 맥의 HS Premiere Bridge 앱 상단에서 [전체 디스크 권한 열기]를 눌러 스위치를 켜 주세요."
+        )
+
+    def ensure_accessible(self, raw_path_str: str) -> None:
+        if has_full_disk_access():
+            return
+        domain = self.extract_domain(raw_path_str)
+        if not domain:
+            return
+
+        now = time.time()
+        with self._lock:
+            ent = self._domains.get(domain)
+            if ent is not None:
+                st = ent.get("status")
+                age = now - float(ent.get("checked_at") or 0.0)
+                pt = ent.get("probe_thread")
+                if st == "allowed" and age < 45.0:
+                    return
+                # 이전 단일 프로브 스레드가 아직 커널(tccd 응답 대기) 안에 머물러 있으면 추가 시스템콜을 절대 발생시키지 않음
+                if pt is not None and pt.is_alive():
+                    self._raise_tcc_error(domain)
+                if st == "blocked" and age < 20.0:
+                    self._raise_tcc_error(domain)
+
+            ev = threading.Event()
+            res_box = [False, False]  # [allowed, not_found]
+
+            def _probe() -> None:
+                try:
+                    if not os.path.exists(domain):
+                        res_box[1] = True
+                        res_box[0] = True
+                    else:
+                        os.listdir(domain)
+                        res_box[0] = True
+                except PermissionError:
+                    res_box[0] = False
+                except OSError as oe:
+                    if oe.errno in (1, 13, 4):  # EPERM, EACCES, EINTR
+                        res_box[0] = False
+                    else:
+                        res_box[0] = True
+                finally:
+                    with self._lock:
+                        cur = self._domains.get(domain)
+                        if cur is not None:
+                            cur["status"] = "allowed" if res_box[0] else "blocked"
+                            cur["checked_at"] = time.time()
+                    ev.set()
+
+            t = threading.Thread(target=_probe, daemon=True, name=f"tcc_probe_{Path(domain).name}")
+            self._domains[domain] = {
+                "status": "blocked",
+                "checked_at": now,
+                "probe_thread": t,
+            }
+            t.start()
+
+        finished = ev.wait(timeout=1.2)
+        if not finished or not res_box[0]:
+            self._raise_tcc_error(domain)
+
+    def listdir_singleflight(self, target: Path) -> List[Path]:
+        key = str(target)
+        with self._dir_scan_lock:
+            existing = self._inflight_scans.get(key)
+            if existing is not None:
+                ev, box = existing
+                leader = False
+            else:
+                ev = threading.Event()
+                box = [None, None]  # [children, err]
+                self._inflight_scans[key] = (ev, box)
+                leader = True
+
+        if not leader:
+            if not ev.wait(timeout=2.5):
+                self._raise_tcc_error(key)
+            if box[1] is not None:
+                raise box[1]
+            return box[0] or []
+
+        def _scan() -> None:
+            try:
+                box[0] = list(target.iterdir())
+            except BaseException as exc:
+                box[1] = exc
+            finally:
+                with self._dir_scan_lock:
+                    self._inflight_scans.pop(key, None)
+                ev.set()
+
+        t = threading.Thread(target=_scan, daemon=True, name="dir_scan_sf")
+        t.start()
+        if not ev.wait(timeout=2.5):
+            self._raise_tcc_error(key)
+        if box[1] is not None:
+            if isinstance(box[1], PermissionError) or (
+                isinstance(box[1], OSError) and getattr(box[1], "errno", 0) in (1, 13, 4)
+            ):
+                self._raise_tcc_error(key)
+            raise box[1]
+        return box[0] or []
+
+
+_HOST_TCC_GUARD = HostTCCDomainGuard()
 
 
 def detect_installed_premiere_apps() -> List[Dict[str, Any]]:
@@ -248,19 +446,21 @@ def list_host_fs_roots() -> Dict[str, Any]:
 
     vol_root = Path("/Volumes")
     host_volumes: List[str] = []
-    if safe_is_dir(vol_root):
+    if os.path.isdir(vol_root):
         try:
-            for v in sorted(vol_root.iterdir()):
-                if v.name.startswith("."):
+            for vname in sorted(os.listdir(vol_root)):
+                if vname.startswith("."):
                     continue
+                vp_str = f"/Volumes/{vname}"
                 try:
-                    if v.is_symlink() and v.resolve() == Path("/"):
-                        continue
+                    if os.path.islink(vp_str):
+                        link_dst = os.readlink(vp_str)
+                        if link_dst == "/":
+                            continue
                 except OSError:
                     continue
-                if safe_is_dir(v):
-                    host_volumes.append(v.name)
-                    roots.append({"label": v.name, "path": str(v), "kind": "volume"})
+                host_volumes.append(vname)
+                roots.append({"label": vname, "path": vp_str, "kind": "volume"})
         except OSError:
             pass
 
@@ -275,34 +475,21 @@ def list_host_fs_roots() -> Dict[str, Any]:
 
 def list_host_directory(dir_path_str: str, search_query: str = "") -> Dict[str, Any]:
     home = Path.home().resolve()
+    if dir_path_str.strip():
+        _HOST_TCC_GUARD.ensure_accessible(dir_path_str)
     found = resolve_existing_unicode_path(dir_path_str) if dir_path_str.strip() else home
     target = found.resolve() if found else Path(dir_path_str).expanduser().resolve(strict=False)
     if not is_allowed_host_fs_path(target):
         raise PermissionError(f"보안 정책상 허용되지 않은 호스트 경로입니다: {target}")
+    _HOST_TCC_GUARD.ensure_accessible(str(target))
     if not safe_is_dir(target):
         raise FileNotFoundError(f"호스트 폴더를 찾을 수 없습니다: {target}")
 
-    scan_box: Dict[str, Any] = {"children": None, "err": None}
-
-    def _scan() -> None:
-        try:
-            scan_box["children"] = list(target.iterdir())
-        except BaseException as exc:
-            scan_box["err"] = exc
-
-    t = threading.Thread(target=_scan, daemon=True)
-    t.start()
-    t.join(timeout=3.8)
-    if t.is_alive() or scan_box["err"] is not None:
-        raise PermissionError(
-            f"호스트 맥에서 '{target}' 접근 권한이 필요합니다. "
-            f"폴더마다 권한을 묻지 않도록 호스트 본체 맥의 HS Premiere Bridge 앱에서 "
-            f"[전체 디스크 권한 열기]를 눌러 스위치를 한 번만 켜 주세요."
-        )
+    scanned_children = _HOST_TCC_GUARD.listdir_singleflight(target)
 
     q_lower = search_query.strip().lower()
     entries: List[Dict[str, Any]] = []
-    for child in scan_box["children"] or []:
+    for child in scanned_children:
         if child.name.startswith(".") or child.name in BLOCKED_SECRET_DIR_NAMES:
             continue
         if q_lower and q_lower not in child.name.lower():
@@ -463,8 +650,16 @@ class BridgeState:
 
 
 class BridgeRequestHandler(BaseHTTPRequestHandler):
-    server_version = "HSPremiereBridgeFluid/3.1"
+    server_version = "HSPremiereBridgeFluid/3.2"
     protocol_version = "HTTP/1.1"
+    timeout = 35.0
+
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
 
     @property
     def state(self) -> BridgeState:
@@ -782,6 +977,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fluid/plan":
                 raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not found.is_file() or not is_allowed_host_fs_path(found):
                     self._send_json({"error": "유효하지 않은 영상 경로입니다."}, status=404)
@@ -793,6 +989,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fluid/header":
                 raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not found.is_file() or not is_allowed_host_fs_path(found):
                     self._send_json({"error": "유효하지 않은 영상 경로입니다.", "code": "ENOENT"}, status=404)
@@ -803,6 +1000,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fluid/gop":
                 raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 gop_idx = int((qs.get("gop") or ["0"])[0])
                 policy = (qs.get("policy") or [""])[0].strip()
                 is_pf = (qs.get("pf") or ["0"])[0] == "1"
@@ -827,6 +1025,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fluid/aux":
                 raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 aux_off = int((qs.get("offset") or ["0"])[0])
                 aux_len = min(4 * 1024 * 1024, max(0, int((qs.get("length") or ["262144"])[0])))
                 use_z = (qs.get("z") or ["1"])[0] == "1"
@@ -868,6 +1067,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 if not raw_p.strip():
                     self._send_json({"error": "경로가 비어 있습니다."}, status=400)
                     return
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 found = resolve_existing_unicode_path(raw_p)
                 if found is None or not is_allowed_host_fs_path(found):
                     self._send_json({"ok": True, "exists": False})
@@ -889,6 +1089,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fs/stream":
                 raw_p = (qs.get("path") or [""])[0]
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 use_z = (qs.get("z") or ["0"])[0] == "1"
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not is_allowed_host_fs_path(found) or not safe_is_file(found):
@@ -1078,7 +1279,17 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "session": saved})
                 return
 
-            # ---------- 호스트 양방향 파일 쓰기 / 폴더 / 삭제 / 이름변경 API ----------
+            # ---------- 호스트 권한 서킷 브레이커 재확인 및 양방향 파일 쓰기 API ----------
+
+            if route == "/api/host/recheck-permissions":
+                if not self._is_localhost():
+                    self._send_json({"error": "로컬 앱에서만 권한 상태를 갱신할 수 있습니다."}, status=403)
+                    return
+                _HOST_TCC_GUARD.reset()
+                reset_documents_tcc_cache()
+                fda = has_full_disk_access(force_wait=True)
+                self._send_json({"ok": True, "full_disk_access": fda})
+                return
 
             if route == "/api/fs/mkdir":
                 body = self._read_json_body()
@@ -1087,6 +1298,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 if not parent_raw or not folder_name:
                     self._send_json({"error": "폴더 경로와 이름을 입력해 주세요."}, status=400)
                     return
+                _HOST_TCC_GUARD.ensure_accessible(parent_raw)
                 parent = resolve_existing_unicode_path(parent_raw) or Path(parent_raw).expanduser()
                 new_dir = (parent / folder_name).resolve(strict=False)
                 if not is_allowed_host_fs_path(new_dir):
@@ -1100,6 +1312,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 raw_p = (body.get("path") or "").strip()
                 trunc = bool(body.get("truncate", False))
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 target = Path(raw_p).expanduser()
                 if not is_allowed_host_fs_path(target):
                     self._send_json({"error": "허용되지 않은 경로입니다."}, status=403)
@@ -1119,6 +1332,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length", "0") or "0")
                 data = self.rfile.read(length) if length > 0 else b""
 
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 existing = resolve_existing_unicode_path(raw_p)
                 target = existing if (existing and existing.is_file()) else Path(raw_p).expanduser()
                 if not is_allowed_host_fs_path(target):
@@ -1140,6 +1354,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
             if route == "/api/fs/remove":
                 body = self._read_json_body()
                 raw_p = (body.get("path") or "").strip()
+                _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not is_allowed_host_fs_path(found):
                     self._send_json({"ok": True})
@@ -1155,6 +1370,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 body = self._read_json_body()
                 src_raw = (body.get("src_path") or "").strip()
                 dst_raw = (body.get("dst_path") or "").strip()
+                _HOST_TCC_GUARD.ensure_accessible(src_raw)
+                _HOST_TCC_GUARD.ensure_accessible(dst_raw)
                 src = resolve_existing_unicode_path(src_raw)
                 dst = Path(dst_raw).expanduser()
                 if not src or not is_allowed_host_fs_path(src) or not is_allowed_host_fs_path(dst):
@@ -1309,6 +1526,13 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 class ReuseThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 256
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout)):
+            return
+        super().handle_error(request, client_address)
 
 
 def _reclaim_port_or_exit_if_healthy(port: int) -> bool:

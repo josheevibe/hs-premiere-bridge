@@ -11,7 +11,11 @@
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSURLSession *apiSession;
 @property (nonatomic, strong) dispatch_queue_t daemonQueue;
+@property (nonatomic, strong) dispatch_queue_t tccProbeQueue;
 @property (nonatomic, assign) BOOL statusBarVisible;
+@property (nonatomic, assign) BOOL cachedFullDiskAccess;
+@property (nonatomic, assign) BOOL tccProbeInFlight;
+@property (nonatomic, assign) NSTimeInterval lastTccProbeAt;
 @property (nonatomic, copy) NSString *reviewDumpDir;
 @property (nonatomic, copy) NSString *verifyCodeArg;
 @end
@@ -32,6 +36,10 @@
     apiCfg.timeoutIntervalForResource = 120.0;
     self.apiSession = [NSURLSession sessionWithConfiguration:apiCfg];
     self.daemonQueue = dispatch_queue_create("com.hs.premiere.bridge.daemonQueue", DISPATCH_QUEUE_SERIAL);
+    self.tccProbeQueue = dispatch_queue_create("com.hs.premiere.bridge.tccProbeQueue", DISPATCH_QUEUE_SERIAL);
+    self.cachedFullDiskAccess = NO;
+    self.tccProbeInFlight = NO;
+    self.lastTccProbeAt = 0.0;
 
     NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments];
     NSUInteger dumpIdx = [args indexOfObject:@"--dump-ui-review"];
@@ -53,6 +61,13 @@
         [self syncBundledBackendFilesSilently];
         NSString *role = [self readSavedRole];
         [self ensureDaemonRunningForRole:role];
+        [self scheduleBackgroundFullDiskAccessRefreshForced:YES];
+    }
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    if (!self.reviewDumpDir && !self.verifyCodeArg) {
+        [self scheduleBackgroundFullDiskAccessRefreshForced:YES];
     }
 }
 
@@ -143,7 +158,7 @@
 
 - (NSString *)currentAppVersionString {
     NSString *v = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"];
-    return (v.length > 0) ? v : @"3.1.0";
+    return (v.length > 0) ? v : @"3.2.1";
 }
 
 - (void)menuCheckForUpdates:(id)sender {
@@ -758,10 +773,11 @@ forHTTPHeaderField:@"User-Agent"];
             @"homeDir": NSHomeDirectory(),
             @"defaultWorkspace": defWs,
             @"isPluginInstalled": @([self isPluginInstalledLocally]),
-            @"fullDiskAccess": @([self hasFullDiskAccessLocally]),
+            @"fullDiskAccess": @(self.cachedFullDiskAccess),
             @"sharedSession": [self readSharedSessionDict],
             @"premiereLive": [self readPremiereLiveDict]
         }];
+        [self scheduleBackgroundFullDiskAccessRefreshForced:NO];
     } else if ([action isEqualToString:@"selfTestResult"]) {
         NSString *out = body[@"summary"] ?: @"";
         printf("%s\n", [out UTF8String]);
@@ -851,10 +867,11 @@ forHTTPHeaderField:@"User-Agent"];
         [self openFullDiskAccessSettings];
     } else if ([action isEqualToString:@"pollLocalSharedFiles"]) {
         [self sendJSCallback:@"onLocalSharedFiles" dict:@{
-            @"fullDiskAccess": @([self hasFullDiskAccessLocally]),
+            @"fullDiskAccess": @(self.cachedFullDiskAccess),
             @"sharedSession": [self readSharedSessionDict],
             @"premiereLive": [self readPremiereLiveDict]
         }];
+        [self scheduleBackgroundFullDiskAccessRefreshForced:NO];
     } else if ([action isEqualToString:@"performSelfUpdate"]) {
         [self performSelfUpdateWithOptions:body];
     }
@@ -1081,7 +1098,7 @@ forHTTPHeaderField:@"User-Agent"];
     NSFileManager *fm = [NSFileManager defaultManager];
     for (NSString *p in probes) {
         if ([fm fileExistsAtPath:p]) {
-            int fd = open([p fileSystemRepresentation], O_RDONLY);
+            int fd = open([p fileSystemRepresentation], O_RDONLY | O_NONBLOCK);
             if (fd >= 0) {
                 close(fd);
                 return YES;
@@ -1092,6 +1109,95 @@ forHTTPHeaderField:@"User-Agent"];
         }
     }
     return NO;
+}
+
+- (void)reloadHostDaemonForUpdatedPermissions {
+    dispatch_async(self.daemonQueue, ^{
+        NSString *role = [self readSavedRole];
+        if (![role isEqualToString:@"host"]) return;
+
+        NSURL *pingURL = [NSURL URLWithString:@"http://127.0.0.1:19765/api/auth/info"];
+        __block BOOL daemonHasFDA = NO;
+        __block BOOL daemonAlive = NO;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [[self.apiSession dataTaskWithURL:pingURL completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSHTTPURLResponse *http = (NSHTTPURLResponse *)resp;
+            if (!err && http && http.statusCode == 200 && data) {
+                NSDictionary *info = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+                if ([info isKindOfClass:[NSDictionary class]]) {
+                    daemonAlive = YES;
+                    daemonHasFDA = [info[@"full_disk_access"] boolValue];
+                }
+            }
+            dispatch_semaphore_signal(sem);
+        }] resume];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)));
+
+        if (daemonAlive && daemonHasFDA) {
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:19765/api/host/recheck-permissions"]];
+            req.HTTPMethod = @"POST";
+            [[self.apiSession dataTaskWithRequest:req completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {}] resume];
+            return;
+        }
+
+        // 앱은 전체 디스크 접근 권한을 얻었는데 기존 백그라운드 데몬이 권한 부여 이전 토큰으로 떠 있는 경우 즉시 재기동해 권한 승계
+        NSString *plistPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/LaunchAgents/com.hs.premiere.remotebridge.host.plist"];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:plistPath]) {
+            NSTask *ul = [[NSTask alloc] init];
+            ul.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+            ul.arguments = @[@"unload", plistPath];
+            [ul launchAndReturnError:nil];
+            [ul waitUntilExit];
+
+            [self killStaleProcessesOnPort:19765 role:@"host"];
+            [NSThread sleepForTimeInterval:0.25];
+
+            NSTask *ld = [[NSTask alloc] init];
+            ld.executableURL = [NSURL fileURLWithPath:@"/bin/launchctl"];
+            ld.arguments = @[@"load", plistPath];
+            [ld launchAndReturnError:nil];
+            [ld waitUntilExit];
+        } else {
+            [self killStaleProcessesOnPort:19765 role:@"host"];
+            [self ensureDaemonRunningForRole:@"host"];
+        }
+    });
+}
+
+- (void)scheduleBackgroundFullDiskAccessRefreshForced:(BOOL)forced {
+    @synchronized (self) {
+        if (self.tccProbeInFlight) {
+            return;
+        }
+        NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+        if (!forced && self.lastTccProbeAt > 0.0 && (now - self.lastTccProbeAt) < 15.0) {
+            return;
+        }
+        self.tccProbeInFlight = YES;
+        self.lastTccProbeAt = now;
+    }
+
+    dispatch_async(self.tccProbeQueue, ^{
+        BOOL hasFDA = [self hasFullDiskAccessLocally];
+        BOOL prevFDA = NO;
+        @synchronized (self) {
+            prevFDA = self.cachedFullDiskAccess;
+            self.cachedFullDiskAccess = hasFDA;
+            self.tccProbeInFlight = NO;
+            self.lastTccProbeAt = [[NSDate date] timeIntervalSince1970];
+        }
+
+        if (hasFDA != prevFDA) {
+            [self sendJSCallback:@"onLocalSharedFiles" dict:@{
+                @"fullDiskAccess": @(hasFDA),
+                @"sharedSession": [self readSharedSessionDict],
+                @"premiereLive": [self readPremiereLiveDict]
+            }];
+        }
+        if (hasFDA) {
+            [self reloadHostDaemonForUpdatedPermissions];
+        }
+    });
 }
 
 - (void)openFullDiskAccessSettings {
@@ -1153,6 +1259,11 @@ forHTTPHeaderField:@"User-Agent"];
         @"blockedVolumes": blocked,
         @"accessibleVolumes": accessible
     }];
+
+    NSMutableURLRequest *recheckReq = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"http://127.0.0.1:19765/api/host/recheck-permissions"]];
+    recheckReq.HTTPMethod = @"POST";
+    [[self.apiSession dataTaskWithRequest:recheckReq completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {}] resume];
+    [self scheduleBackgroundFullDiskAccessRefreshForced:YES];
 
     if (openSettingsIfBlocked) {
         dispatch_async(dispatch_get_main_queue(), ^{
