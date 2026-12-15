@@ -31,7 +31,7 @@ CEP_TARGET_DIR="$HOME/Library/Application Support/Adobe/CEP/extensions/com.hs.pr
 APP_HOME_DIR="$HOME/.hs_premiere_remote_bridge"
 
 echo "========================================================"
-echo "HS Premiere Bridge v3.1.0 설치 시작 (모드: $ROLE)"
+echo "HS Premiere Bridge v3.2.0 설치 시작 (모드: $ROLE)"
 echo "========================================================"
 
 # 1. 전 버전 Premiere Pro (CC 2018 ~ 2027+) CEP 확장 로드 허용 (CSXS.8 ~ CSXS.14)

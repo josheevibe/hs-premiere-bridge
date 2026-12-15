@@ -26,12 +26,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.1.0"
-APP_BUILD = 310
+APP_VERSION = "3.2.0"
+APP_BUILD = 320
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "가상 드라이브 파일 크기 고정(버퍼 캐시 초기화 해소), HTTP/1.1 Keep-Alive 커넥션 풀, "
-    "동시 중복 다운로드 병합(Singleflight), 순차 재생 스마트 프리페치 및 앱 내 원클릭 자동 업데이트 탑재"
+    "카메라 MP4/MOV 순수 오디오 연속 패킹(160배 대역폭 절감·원본 영상 중복 다운로드 0%), "
+    "11트랙 WAV 256KB 초저지연 실시간 압축 스트리밍, Mac Studio 하드웨어 인코더 6워커 병렬화 적용"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 

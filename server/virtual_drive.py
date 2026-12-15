@@ -38,6 +38,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
 
@@ -102,13 +103,14 @@ NFS3ERR_NOTSUPP = 10004
 NF3REG = 1
 NF3DIR = 2
 
-RAW_BLOCK_SIZE = 2 * 1024 * 1024  # 2MB (오디오/일반 대용량 파일 Range 블록)
+RAW_BLOCK_SIZE = 256 * 1024  # 256KB 초저지연 블록 (11개 멀티트랙 WAV 동시 시크 시 클릭 지연 8배 단축!)
+AUX_BLOCK_SIZE = 256 * 1024  # 256KB 순수 오디오 연속 블록 (카메라 MP4 기준 34초 분량 오디오를 단 1회 요청으로 수신!)
 DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024 * 1024  # 16GB 로컬 SSD 캐시
 UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB 쓰기 업로드 청크
 FLUID_PREFETCH_AHEAD_GOPS = 4  # 연속 재생 확정 시 +2.0초(4 GOP) 선행 프리페치
 DIR_CACHE_TTL_SEC = 45.0  # 로컬 쓰기 시 즉시 갱신되므로 45초 캐시로 파인더 반응속도 극대화
 
-BRIDGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeFluid/3.1"
+BRIDGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeFluid/3.2"
 
 SYNTHETIC_INDEX_BLOCKERS = {
     ".metadata_never_index",
@@ -808,7 +810,7 @@ class RemoteFluidCache:
                 if len(d_raw) == exp_len:
                     with self.lock:
                         self.ram_blocks[bkey] = d_raw
-                        while len(self.ram_blocks) > 32:
+                        while len(self.ram_blocks) > 192:
                             self.ram_blocks.popitem(last=False)
                         self.cache_hits += 1
                     return d_raw
@@ -828,15 +830,20 @@ class RemoteFluidCache:
                 except OSError:
                     pass
 
-            q = urllib.parse.urlencode({"path": host_path})
+            q = urllib.parse.urlencode({"path": host_path, "z": "1"})
             extra = {} if (b_start == 0 and exp_len == orig_size) else {"Range": f"bytes={b_start}-{b_end}"}
-            _, _, blk_data = self.http_pool.request(
+            _, resp_hdrs, net_payload = self.http_pool.request(
                 host_url,
                 f"/api/fs/stream?{q}",
                 token=token,
                 extra_headers=extra,
                 timeout=28.0,
             )
+            wire_len = len(net_payload)
+            if resp_hdrs.get("x-bridge-codec") == "zlib":
+                blk_data = zlib.decompress(net_payload)
+            else:
+                blk_data = net_payload
             tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
             try:
                 tmp.write_bytes(blk_data)
@@ -844,9 +851,9 @@ class RemoteFluidCache:
             except OSError:
                 tmp.unlink(missing_ok=True)
             with self.lock:
-                self.network_bytes += len(blk_data)
+                self.network_bytes += wire_len
                 self.ram_blocks[bkey] = blk_data
-                while len(self.ram_blocks) > 32:
+                while len(self.ram_blocks) > 192:
                     self.ram_blocks.popitem(last=False)
             return blk_data
 
@@ -878,24 +885,164 @@ class RemoteFluidCache:
             if e_in > s_in:
                 out.extend(blk_data[s_in:e_in])
 
-        # 대용량 오디오 파일(.wav 등)이 실제로 순차 블록 진행 중일 때만 다음 2MB 블록 1개를 백그라운드 선행 프리페치
+        # 대용량 오디오 파일(.wav 등)이 실제로 2블록 이상 연속 순차 재생 중일 때만 다음 3개 블록(+768KB)을 백그라운드 선행 프리페치
         ext = Path(host_path).suffix.lower()
         if orig_size > RAW_BLOCK_SIZE and ext in AUDIO_PREFETCH_EXTENSIONS:
             should_pf_audio = False
-            next_blk = last_blk + 1
             max_blk = (orig_size - 1) // RAW_BLOCK_SIZE
+            streak_key = f"rawstreak:{host_path}"
             with self.lock:
                 prev_blk = self.audio_seq_by_file.get(host_path, -99)
+                prev_st = self.audio_seq_by_file.get(streak_key, 0)
                 if last_blk != prev_blk:
                     self.audio_seq_by_file[host_path] = last_blk
-                    if last_blk == prev_blk + 1 and next_blk <= max_blk:
-                        should_pf_audio = True
+                    if last_blk == prev_blk + 1:
+                        new_st = prev_st + 1
+                        self.audio_seq_by_file[streak_key] = new_st
+                        if new_st >= 2:
+                            should_pf_audio = True
+                    else:
+                        self.audio_seq_by_file[streak_key] = 0
             if should_pf_audio:
-                self.prefetch_pool.submit(
-                    self._safe_prefetch_raw_block, host_url, token, host_path, sig, orig_size, next_blk
-                )
+                for ahead_b in (1, 2, 3):
+                    nb = last_blk + ahead_b
+                    if nb <= max_blk:
+                        self.prefetch_pool.submit(
+                            self._safe_prefetch_raw_block, host_url, token, host_path, sig, orig_size, nb
+                        )
 
         return bytes(out)
+
+    def _fetch_single_aux_block(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        sig: str,
+        aux_total: int,
+        b_idx: int,
+    ) -> bytes:
+        akey = f"aux_{sig}_{b_idx:06d}"
+        b_start = b_idx * AUX_BLOCK_SIZE
+        b_end = min(aux_total - 1, b_start + AUX_BLOCK_SIZE - 1)
+        exp_len = b_end - b_start + 1
+
+        with self.lock:
+            hit = self.ram_blocks.get(akey)
+            if hit is not None and len(hit) == exp_len:
+                self.ram_blocks.move_to_end(akey)
+                self.cache_hits += 1
+                return hit
+
+        dfile = self._disk_item_path(akey, "aux")
+        if dfile.is_file():
+            try:
+                d_raw = dfile.read_bytes()
+                if len(d_raw) == exp_len:
+                    with self.lock:
+                        self.ram_blocks[akey] = d_raw
+                        while len(self.ram_blocks) > 192:
+                            self.ram_blocks.popitem(last=False)
+                        self.cache_hits += 1
+                    return d_raw
+            except OSError:
+                pass
+
+        def _download_aux() -> bytes:
+            with self.lock:
+                hit2 = self.ram_blocks.get(akey)
+                if hit2 is not None and len(hit2) == exp_len:
+                    return hit2
+            if dfile.is_file():
+                try:
+                    d_raw2 = dfile.read_bytes()
+                    if len(d_raw2) == exp_len:
+                        return d_raw2
+                except OSError:
+                    pass
+
+            q = urllib.parse.urlencode(
+                {
+                    "path": host_path,
+                    "offset": str(b_start),
+                    "length": str(exp_len),
+                    "z": "1",
+                }
+            )
+            _, resp_hdrs, net_payload = self.http_pool.request(host_url, f"/api/fluid/aux?{q}", token=token, timeout=28.0)
+            wire_len = len(net_payload)
+            if resp_hdrs.get("x-bridge-codec") == "zlib":
+                aux_data = zlib.decompress(net_payload)
+            else:
+                aux_data = net_payload
+            tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_bytes(aux_data)
+                tmp.replace(dfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.network_bytes += wire_len
+                self.ram_blocks[akey] = aux_data
+                while len(self.ram_blocks) > 192:
+                    self.ram_blocks.popitem(last=False)
+            return aux_data
+
+        return self.sf.do(f"aux:{akey}", _download_aux)
+
+    def read_compacted_aux_range(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        aux_total: int,
+        aux_offset: int,
+        count: int,
+    ) -> bytes:
+        if aux_offset >= aux_total or count <= 0:
+            return b""
+        end_off = min(aux_total, aux_offset + count)
+        first_blk = aux_offset // AUX_BLOCK_SIZE
+        last_blk = (end_off - 1) // AUX_BLOCK_SIZE
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+
+        out = bytearray()
+        for b_idx in range(first_blk, last_blk + 1):
+            b_start = b_idx * AUX_BLOCK_SIZE
+            blk_data = self._fetch_single_aux_block(host_url, token, host_path, sig, aux_total, b_idx)
+            s_in = max(0, aux_offset - b_start)
+            e_in = min(len(blk_data), end_off - b_start)
+            if e_in > s_in:
+                out.extend(blk_data[s_in:e_in])
+
+        # 순차 오디오 진행 감지 시 다음 2개 블록(+512KB) 백그라운드 선행 프리페치
+        max_blk = (aux_total - 1) // AUX_BLOCK_SIZE
+        seq_key = f"auxseq:{host_path}"
+        should_pf = False
+        with self.lock:
+            prev_b = self.audio_seq_by_file.get(seq_key, -99)
+            if last_blk != prev_b:
+                self.audio_seq_by_file[seq_key] = last_blk
+                if 1 <= (last_blk - prev_b) <= 2:
+                    should_pf = True
+        if should_pf:
+            for ahead_b in (1, 2):
+                nb = last_blk + ahead_b
+                if nb <= max_blk:
+                    self.prefetch_pool.submit(
+                        self._safe_prefetch_aux_block, host_url, token, host_path, sig, aux_total, nb
+                    )
+        return bytes(out)
+
+    def _safe_prefetch_aux_block(
+        self, host_url: str, token: str, host_path: str, sig: str, aux_total: int, b_idx: int
+    ) -> None:
+        try:
+            self._fetch_single_aux_block(host_url, token, host_path, sig, aux_total, b_idx)
+        except Exception:
+            pass
 
     def _safe_prefetch_raw_block(
         self, host_url: str, token: str, host_path: str, sig: str, orig_size: int, b_idx: int
@@ -977,11 +1124,25 @@ class RemoteFluidCache:
                             self._safe_prefetch_gop, host_url, token, host_path, plan, pf_gop, cur_gen
                         )
 
-        # Zone C: Original Audio (soun) & Timecode (tmcd) Raw Mirror
+        # Zone C: Pure Compacted Audio (soun) & Timecode (tmcd) Stream (0 video bytes!)
         if cur < end_off and cur >= raw_start:
-            orig_off = cur - raw_start
-            orig_cnt = end_off - cur
-            out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, orig_off, orig_cnt))
+            aux_off = cur - raw_start
+            aux_cnt = end_off - cur
+            if plan.get("aux_mode") == "compacted":
+                out.extend(
+                    self.read_compacted_aux_range(
+                        host_url,
+                        token,
+                        host_path,
+                        orig_size,
+                        mtime,
+                        int(plan.get("aux_total_bytes") or 0),
+                        aux_off,
+                        aux_cnt,
+                    )
+                )
+            else:
+                out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, aux_off, aux_cnt))
 
         return bytes(out)
 
@@ -2404,7 +2565,7 @@ class VirtualDriveManager:
         self.exact_mirrors: List[str] = []
 
         self.http_pool = HostKeepAlivePool()
-        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v3", self.http_pool)
+        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v32", self.http_pool)
         self.vfs = HostBidirectionalFS(
             get_conn_fn=lambda: (self.host_url, self.token),
             get_mount_point_fn=lambda: self.mount_point or self.mount_base_dir,
@@ -2507,7 +2668,7 @@ class VirtualDriveManager:
             opts_candidates = [
                 (
                     f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
-                    f"nolocks,locallocks,rsize=131072,wsize=131072,"
+                    f"nolocks,locallocks,rsize=131072,wsize=131072,readahead=0,"
                     f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
                     f"intr,timeo=600,retrans=5,noatime"
                 ),

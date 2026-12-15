@@ -30,6 +30,7 @@ import unicodedata
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -63,7 +64,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.1.0"
+DAEMON_VERSION = "3.2.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -359,7 +360,7 @@ class BridgeState:
         self.fluid_host = FluidStreamHostEngine(
             state_dir=self.state_dir,
             engine_bin=locate_fluid_engine_binary(),
-            worker_count=4 if mode == "host" else 1,
+            worker_count=6 if mode == "host" else 1,
         )
         self.virtual_drive = VirtualDriveManager(self.state_dir)
         self.updater = UpdateManager(self.state_dir)
@@ -478,6 +479,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "/api/auth/users",
                 "/api/fluid/telemetry",
                 "/api/fluid/gop",
+                "/api/fluid/aux",
+                "/api/fs/stream",
                 "/api/fs/stat",
             )
         ):
@@ -500,7 +503,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token, Range")
-        self.send_header("Access-Control-Expose-Headers", "X-Fluid-Tier, X-Fluid-Encode-Ms, X-Bundle-Archive")
+        self.send_header("Access-Control-Expose-Headers", "X-Fluid-Tier, X-Fluid-Encode-Ms, X-Bundle-Archive, X-Bridge-Codec, X-Raw-Length")
 
     def _is_localhost(self) -> bool:
         if self.client_address[0] not in {"127.0.0.1", "::1"}:
@@ -822,6 +825,30 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if route == "/api/fluid/aux":
+                raw_p = (qs.get("path") or [""])[0]
+                aux_off = int((qs.get("offset") or ["0"])[0])
+                aux_len = min(4 * 1024 * 1024, max(0, int((qs.get("length") or ["262144"])[0])))
+                use_z = (qs.get("z") or ["1"])[0] == "1"
+                found = resolve_existing_unicode_path(raw_p)
+                if not found or not found.is_file() or not is_allowed_host_fs_path(found):
+                    self._send_json({"error": "유효하지 않은 영상 경로입니다.", "code": "ENOENT"}, status=404)
+                    return
+                raw_aux = self.state.fluid_host.read_compacted_aux_slice(found, aux_off, aux_len)
+                if use_z and len(raw_aux) >= 1024:
+                    comp = zlib.compress(raw_aux, level=1)
+                    if len(comp) < len(raw_aux):
+                        self._send_bytes(
+                            comp,
+                            extra_headers={
+                                "X-Bridge-Codec": "zlib",
+                                "X-Raw-Length": str(len(raw_aux)),
+                            },
+                        )
+                        return
+                self._send_bytes(raw_aux, extra_headers={"X-Bridge-Codec": "raw", "X-Raw-Length": str(len(raw_aux))})
+                return
+
             # ---------- 호스트 파일시스템 엔드포인트 ----------
 
             if route == "/api/fs/roots":
@@ -862,10 +889,33 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fs/stream":
                 raw_p = (qs.get("path") or [""])[0]
+                use_z = (qs.get("z") or ["0"])[0] == "1"
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not is_allowed_host_fs_path(found) or not safe_is_file(found):
                     self._send_json({"error": "파일을 찾을 수 없거나 허용되지 않은 경로입니다."}, status=404)
                     return
+                range_hdr = self.headers.get("Range")
+                if use_z and range_hdr and range_hdr.startswith("bytes="):
+                    m = re.match(r"bytes=(\d+)-(\d+)", range_hdr)
+                    if m:
+                        f_sz = found.stat().st_size
+                        r_s = int(m.group(1))
+                        r_e = min(f_sz - 1, int(m.group(2)))
+                        r_len = r_e - r_s + 1
+                        if 0 <= r_s <= r_e < f_sz and 1024 <= r_len <= 2 * 1024 * 1024:
+                            with found.open("rb") as rf:
+                                rf.seek(r_s)
+                                slice_raw = rf.read(r_len)
+                            comp = zlib.compress(slice_raw, level=1)
+                            if len(comp) < len(slice_raw):
+                                self._send_bytes(
+                                    comp,
+                                    extra_headers={
+                                        "X-Bridge-Codec": "zlib",
+                                        "X-Raw-Length": str(len(slice_raw)),
+                                    },
+                                )
+                                return
                 self._stream_file(found)
                 return
 

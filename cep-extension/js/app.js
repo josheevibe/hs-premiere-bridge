@@ -17,7 +17,7 @@
 
   var HOST_DAEMON_URL = "http://127.0.0.1:19765";
   var REMOTE_AGENT_URL = "http://127.0.0.1:19766";
-  var EXPECTED_DAEMON_VER = "3.1.0";
+  var EXPECTED_DAEMON_VER = "3.2.0";
 
   var TIER_LABELS = {
     high: "고화질 (4.5 Mbps)",
