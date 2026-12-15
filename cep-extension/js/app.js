@@ -17,12 +17,13 @@
 
   var HOST_DAEMON_URL = "http://127.0.0.1:19765";
   var REMOTE_AGENT_URL = "http://127.0.0.1:19766";
-  var EXPECTED_DAEMON_VER = "3.2.1";
+  var EXPECTED_DAEMON_VER = "3.3.0";
 
   var TIER_LABELS = {
     high: "고화질 (4.5 Mbps)",
     balanced: "균형 (2.2 Mbps)",
-    turbo: "초경량 멀티캠 (1.15 Mbps)"
+    turbo: "초경량 멀티캠 (1.15 Mbps)",
+    ultra_low: "극초경량 극속 (0.45 Mbps)"
   };
 
   var state = {

@@ -990,10 +990,11 @@
             <div class="field-group">
               <label class="field-label" for="fluidPolicySelect">실시간 스트리밍 화질 및 하이브리드 부하 제어</label>
               <select id="fluidPolicySelect" class="select" onchange="UI.changeFluidPolicy(this.value)">
-                <option value="auto">자동 · 실시간 부하 감지 하이브리드 전환 (권장 · 단일 고화질 ↔ 멀티캠 초경량)</option>
+                <option value="auto">자동 · 실시간 부하 감지 하이브리드 전환 (권장 · 단일 고화질 ↔ 14캠 극초경량)</option>
                 <option value="high">고화질 고정 · 단일/2캠 정밀 편집용 (4.5 Mbps)</option>
                 <option value="balanced">균형 고정 · 일반 다중 트랙 편집용 (2.2 Mbps)</option>
-                <option value="turbo">초경량 고속 고정 · 다중 멀티캠 및 저속 와이파이용 (1.15 Mbps)</option>
+                <option value="turbo">초경량 고속 고정 · 일반 멀티캠용 (1.15 Mbps)</option>
+                <option value="ultra_low">극초경량 극속 고정 · 8~14캠 대규모 멀티캠 및 원격 와이파이용 (0.45 Mbps)</option>
               </select>
             </div>
 
@@ -1106,7 +1107,7 @@
         <span id="statusPluginState" style="flex-shrink:0;">프리미어 확장: 확인 중</span>
       </div>
       <div class="row" style="gap:8px;flex-shrink:0;">
-        <span id="statusAppVer" class="mono">v3.2.1</span>
+        <span id="statusAppVer" class="mono">v3.3.0</span>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.checkForUpdatesManual()">업데이트 확인</button>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.openUpdateSettingsModal(this)">업데이트 설정</button>
         <span id="statusPortInfo">로컬 포트 <span class="mono">19765</span></span>
@@ -1532,7 +1533,8 @@
     const tierLabels = {
       high: "고화질 (4.5 Mbps)",
       balanced: "균형 (2.2 Mbps)",
-      turbo: "초경량 멀티캠 (1.15 Mbps)"
+      turbo: "초경량 멀티캠 (1.15 Mbps)",
+      ultra_low: "극초경량 극속 (0.45 Mbps)"
     };
     const activeTier = (tel && tel.active_tier) || (cacheMetrics && cacheMetrics.last_host_tier) || "high";
     const streams = (tel && tel.active_streams) || 0;

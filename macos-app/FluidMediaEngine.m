@@ -206,6 +206,11 @@ static FluidSessionContext *getOrCreateWarmEncoder(int32_t width, int32_t height
         VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
         VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
 
+        int32_t zeroDelay = 0;
+        CFNumberRef delayNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &zeroDelay);
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, delayNum);
+        CFRelease(delayNum);
+
         int32_t maxKf = 120;
         CFNumberRef gopNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &maxKf);
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
@@ -222,7 +227,7 @@ static FluidSessionContext *getOrCreateWarmEncoder(int32_t width, int32_t height
     VTSessionSetProperty(ctx.session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
     CFRelease(fpsNum);
 
-    int32_t safeBitrate = bitrate >= 800000 ? bitrate : 800000;
+    int32_t safeBitrate = bitrate >= 280000 ? bitrate : 280000;
     CFNumberRef brNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &safeBitrate);
     VTSessionSetProperty(ctx.session, kVTCompressionPropertyKey_AverageBitRate, brNum);
     CFRelease(brNum);
@@ -291,7 +296,7 @@ static AVURLAsset *getCachedAsset(NSString *path) {
     (void)[newAsset tracksWithMediaType:AVMediaTypeVideo];
     gAssetCache[path] = newAsset;
     [gAssetLRU addObject:path];
-    while (gAssetLRU.count > 20) {
+    while (gAssetLRU.count > 80) {
         NSString *old = gAssetLRU.firstObject;
         [gAssetLRU removeObjectAtIndex:0];
         [gAssetCache removeObjectForKey:old];
@@ -310,13 +315,13 @@ static WarmReaderStream *acquireReaderForSegment(
 ) {
     if (!gReaderCache) gReaderCache = [NSMutableDictionary dictionary];
 
-    // Evict idle readers older than 12s or excess > 8 streams
+    // Evict idle readers older than 25s or excess > 28 streams (14캠 멀티캠 동시 Warm 리더 유지)
     double now = monotonicMs();
-    if (gReaderCache.count > 8) {
+    if (gReaderCache.count > 28) {
         NSArray<NSString *> *keys = [gReaderCache allKeys];
         for (NSString *k in keys) {
             WarmReaderStream *ws = gReaderCache[k];
-            if ((now - ws.lastUsedMs) > 12000.0) {
+            if ((now - ws.lastUsedMs) > 25000.0) {
                 [ws cancel];
                 [gReaderCache removeObjectForKey:k];
             }
@@ -329,11 +334,33 @@ static WarmReaderStream *acquireReaderForSegment(
         existing.reader.status == AVAssetReaderStatusReading &&
         existing.timescale == timescale &&
         existing.width == width &&
-        existing.height == height &&
-        llabs(existing.nextExpectedTs - startTs) <= (frameDur / 2 + 2)) {
-        existing.lastUsedMs = now;
-        if (reusedOut) *reusedOut = YES;
-        return existing;
+        existing.height == height) {
+        int64_t deltaTs = startTs - existing.nextExpectedTs;
+        int64_t tol = (frameDur / 2 + 2);
+        if (llabs(deltaTs) <= tol) {
+            existing.lastUsedMs = now;
+            if (reusedOut) *reusedOut = YES;
+            return existing;
+        }
+        // 전방 1~45프레임(1.5초) 이내 근거리 스킵이면 SMB NAS 재시크(380ms) 대신 열린 리더에서 고속 드레인(~25ms)!
+        if (deltaTs > tol && frameDur > 0 && deltaTs <= (frameDur * 45 + tol)) {
+            int32_t skipCount = (int32_t)((deltaTs + (frameDur / 2)) / frameDur);
+            BOOL drainedOK = YES;
+            for (int32_t s = 0; s < skipCount; s++) {
+                CMSampleBufferRef dropBuf = [existing.output copyNextSampleBuffer];
+                if (!dropBuf) {
+                    drainedOK = NO;
+                    break;
+                }
+                CFRelease(dropBuf);
+            }
+            if (drainedOK && existing.reader.status == AVAssetReaderStatusReading) {
+                existing.nextExpectedTs += (int64_t)skipCount * frameDur;
+                existing.lastUsedMs = now;
+                if (reusedOut) *reusedOut = YES;
+                return existing;
+            }
+        }
     }
 
     if (existing) {

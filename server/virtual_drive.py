@@ -358,12 +358,45 @@ def is_temp_adobe_cache(p: str) -> bool:
     )
 
 
+def detect_active_volume_mirrors_for_mount(mount_point: Path) -> Set[str]:
+    """
+    리모트 맥북의 `/Volumes/<볼륨명>`이 가상 드라이브(`mount_point/Volumes/<볼륨명>`)로 심볼릭 미러링되어 있는지 감지.
+    미러가 켜진 볼륨은 `.prproj`를 열 때도 `/Volumes/NAS/...` 호스트 네이티브 경로 원형 그대로 유지하여
+    리모트 Premiere Pro 내부 File Path 컬럼까지 호스트와 100% 동일한 네이티브 경로로 동작하게 한다.
+    """
+    active: Set[str] = set()
+    vol_dir = mount_point / "Volumes"
+    try:
+        if not os.path.isdir("/Volumes"):
+            return active
+        mp_str = str(mount_point).rstrip("/")
+        for entry in os.listdir("/Volumes"):
+            if entry.startswith("."):
+                continue
+            lv = f"/Volumes/{entry}"
+            if os.path.islink(lv):
+                try:
+                    target = os.readlink(lv)
+                    expected = f"{mp_str}/Volumes/{entry}"
+                    if target.rstrip("/") == expected.rstrip("/") or os.path.realpath(lv) == os.path.realpath(str(vol_dir / entry)):
+                        active.add(f"/Volumes/{entry}")
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return active
+
+
 def translate_prproj_bytes_on_read(
     raw_bytes: bytes,
     mount_point: Path,
     target_premiere_major: Optional[int] = None,
 ) -> bytes:
-    """마운트 드라이브에서 .prproj 를 열 때 호스트 경로(/Volumes/..., /Users/...)를 마운트 경로로 실시간 매핑."""
+    """
+    마운트 드라이브에서 .prproj 를 열 때:
+    - [동일 경로(/Volumes) 미러]가 켜진 볼륨(예: /Volumes/NAS/...)은 호스트 네이티브 경로 1:1 원형 그대로 유지!
+    - 미러가 없거나 /Users/... 경로인 경우에만 마운트 경로로 실시간 자동 매핑.
+    """
     is_gz = raw_bytes[:2] == b"\x1f\x8b"
     try:
         xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
@@ -372,12 +405,16 @@ def translate_prproj_bytes_on_read(
         return raw_bytes
 
     mp_prefix = str(mount_point).rstrip("/")
+    mirrored_vols = detect_active_volume_mirrors_for_mount(mount_point)
     tag_re = re.compile(r"<(ActualMediaFilePath|FilePath|MediaFileHistory0)>([^<\r\n]+)</\1>")
 
     def _map_tag(m: re.Match) -> str:
         tag, val = m.group(1), m.group(2)
         if is_temp_adobe_cache(val) or val.startswith(mp_prefix + "/"):
             return m.group(0)
+        for mv in mirrored_vols:
+            if val == mv or val.startswith(mv + "/"):
+                return m.group(0)
         if val.startswith("/Volumes/") or val.startswith("/Users/"):
             return f"<{tag}>{mp_prefix}{val}</{tag}>"
         return m.group(0)
@@ -527,7 +564,7 @@ class RemoteFluidCache:
         self.ram_gops: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.ram_blocks: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.plan_cache: Dict[str, Dict[str, Any]] = {}
-        self.header_cache: Dict[str, bytes] = {}
+        self.header_cache: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
 
         # host_path -> (last_gop, gen_id, sequential_streak)
         self.seek_gen_by_file: Dict[str, Tuple[int, int, int]] = {}
@@ -648,6 +685,7 @@ class RemoteFluidCache:
         with self.lock:
             hit = self.header_cache.get(sig)
             if hit:
+                self.header_cache.move_to_end(sig)
                 return hit
 
         hfile = self._disk_item_path(f"hdr_{sig}", "bin")
@@ -657,6 +695,8 @@ class RemoteFluidCache:
                 if raw:
                     with self.lock:
                         self.header_cache[sig] = raw
+                        while len(self.header_cache) > 240:
+                            self.header_cache.popitem(last=False)
                     return raw
             except OSError:
                 pass
@@ -665,6 +705,7 @@ class RemoteFluidCache:
             with self.lock:
                 hit2 = self.header_cache.get(sig)
                 if hit2:
+                    self.header_cache.move_to_end(sig)
                     return hit2
             if hfile.is_file():
                 try:
@@ -672,11 +713,18 @@ class RemoteFluidCache:
                     if raw2:
                         with self.lock:
                             self.header_cache[sig] = raw2
+                            while len(self.header_cache) > 240:
+                                self.header_cache.popitem(last=False)
                         return raw2
                 except OSError:
                     pass
-            q = urllib.parse.urlencode({"path": host_path})
-            _, _, raw_hdr = self.http_pool.request(host_url, f"/api/fluid/header?{q}", token=token, timeout=22.0)
+            q = urllib.parse.urlencode({"path": host_path, "z": "1"})
+            _, resp_hdrs, net_hdr = self.http_pool.request(host_url, f"/api/fluid/header?{q}", token=token, timeout=22.0)
+            wire_len = len(net_hdr)
+            if resp_hdrs.get("x-bridge-codec") == "zlib":
+                raw_hdr = zlib.decompress(net_hdr)
+            else:
+                raw_hdr = net_hdr
             tmp = hfile.parent / f".tmp_{hfile.name}_{threading.get_ident()}"
             try:
                 tmp.write_bytes(raw_hdr)
@@ -684,10 +732,10 @@ class RemoteFluidCache:
             except OSError:
                 tmp.unlink(missing_ok=True)
             with self.lock:
-                if len(self.header_cache) > 64:
-                    self.header_cache.clear()
                 self.header_cache[sig] = raw_hdr
-                self.network_bytes += len(raw_hdr)
+                while len(self.header_cache) > 240:
+                    self.header_cache.popitem(last=False)
+                self.network_bytes += wire_len
             return raw_hdr
 
         return self.sf.do(f"hdr:{sig}", _load_hdr)
@@ -727,7 +775,7 @@ class RemoteFluidCache:
                 padded = unpack_and_pad_gop_packet(pkt, expected_frames)
                 with self.lock:
                     self.ram_gops[gkey] = padded
-                    while len(self.ram_gops) > 40:
+                    while len(self.ram_gops) > 240:
                         self.ram_gops.popitem(last=False)
                     self.cache_hits += 1
                 return padded
@@ -776,7 +824,7 @@ class RemoteFluidCache:
                 self.network_gops += 1
                 self.network_bytes += len(pkt)
                 self.ram_gops[gkey] = padded
-                while len(self.ram_gops) > 40:
+                while len(self.ram_gops) > 240:
                     self.ram_gops.popitem(last=False)
             return padded
 
@@ -2587,7 +2635,7 @@ class VirtualDriveManager:
         self.last_error: str = ""
 
     def set_quality_policy(self, policy: str) -> Dict[str, Any]:
-        if policy in {"auto", "high", "balanced", "turbo"}:
+        if policy in {"auto", "high", "balanced", "turbo", "ultra_low"}:
             self.fluid_cache.quality_policy = policy
         return self.get_status()
 
@@ -2679,6 +2727,12 @@ class VirtualDriveManager:
             opts_candidates = [
                 (
                     f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
+                    f"nolocks,locallocks,rsize=524288,wsize=524288,readahead=0,"
+                    f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
+                    f"intr,timeo=600,retrans=5,noatime"
+                ),
+                (
+                    f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
                     f"nolocks,locallocks,rsize=131072,wsize=131072,readahead=0,"
                     f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
                     f"intr,timeo=600,retrans=5,noatime"
@@ -2742,6 +2796,8 @@ class VirtualDriveManager:
             res = subprocess.run(["/usr/bin/osascript", "-e", apple_script], capture_output=True, text=True)
             if res.returncode != 0:
                 raise RuntimeError("동일 경로(/Volumes) 미러 생성이 취소되었거나 권한 승인에 실패했습니다.")
+            # 미러가 새로 활성화되었으므로 기존 .prproj 경로 변환 캐시를 즉시 비워 다음 열기부터 /Volumes/NAS 네이티브 경로로 노출!
+            self.vfs.reset_caches()
 
         return self.get_status()
 

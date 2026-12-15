@@ -158,7 +158,7 @@
 
 - (NSString *)currentAppVersionString {
     NSString *v = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"];
-    return (v.length > 0) ? v : @"3.2.1";
+    return (v.length > 0) ? v : @"3.3.0";
 }
 
 - (void)menuCheckForUpdates:(id)sender {
@@ -1193,9 +1193,9 @@ forHTTPHeaderField:@"User-Agent"];
                 @"sharedSession": [self readSharedSessionDict],
                 @"premiereLive": [self readPremiereLiveDict]
             }];
-        }
-        if (hasFDA) {
-            [self reloadHostDaemonForUpdatedPermissions];
+            if (hasFDA) {
+                [self reloadHostDaemonForUpdatedPermissions];
+            }
         }
     });
 }

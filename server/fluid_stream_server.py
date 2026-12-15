@@ -54,8 +54,13 @@ HYBRID_TIERS: Dict[str, Dict[str, Any]] = {
     },
     "turbo": {
         "key": "turbo",
-        "label": "초경량 고속 스트리밍 (멀티캠·고부하)",
+        "label": "초경량 고속 스트리밍 (일반 멀티캠)",
         "bitrate": 1150000,
+    },
+    "ultra_low": {
+        "key": "ultra_low",
+        "label": "극초경량 극속 스트리밍 (0.45 Mbps · 다중 멀티캠)",
+        "bitrate": 450000,
     },
 }
 
@@ -622,7 +627,7 @@ class FluidStreamHostEngine:
     호스트 본체 맥에서 동작하는 실시간 VideoToolbox 스트리밍 엔진 + 실시간 부하 감지 하이브리드 제어기(ABR).
     """
 
-    def __init__(self, state_dir: Path, engine_bin: Path, worker_count: int = 6):
+    def __init__(self, state_dir: Path, engine_bin: Path, worker_count: int = 10):
         self.state_dir = state_dir
         self.gop_cache_dir = self.state_dir / "host_fluid_cache"
         self.gop_cache_dir.mkdir(parents=True, exist_ok=True)
@@ -669,7 +674,7 @@ class FluidStreamHostEngine:
             return w
 
     def set_quality_policy(self, policy: str) -> Dict[str, Any]:
-        if policy in {"auto", "high", "balanced", "turbo"}:
+        if policy in {"auto", "high", "balanced", "turbo", "ultra_low"}:
             with self.telemetry_lock:
                 self.quality_policy = policy
         return self.get_telemetry()
@@ -693,12 +698,15 @@ class FluidStreamHostEngine:
             chosen = policy
         else:
             # 실시간 하이브리드 부하 감지(ABR) 결정 로직:
-            # - 활성 카메라 5대 이상(멀티캠 동시 재생) 또는 동시 인코딩 큐 >= 6 또는 인코딩 지연 > 480ms -> 초경량 고속(turbo)
-            # - 활성 카메라 3~4대 또는 동시 인코딩 큐 >= 3 또는 인코딩 지연 > 280ms -> 균형(balanced)
-            # - 단일·2캠 여유 상태 -> 고화질(high)
-            if active_streams >= 5 or inflight >= 6 or ewma > 480.0:
+            # - 활성 카메라 7대 이상(대규모 10~14캠 멀티캠) 또는 동시 인코딩 큐 >= 8 또는 지연 > 320ms -> 극초경량(ultra_low, 0.45Mbps)
+            # - 활성 카메라 4~6대 또는 동시 인코딩 큐 >= 5 또는 인코딩 지연 > 230ms -> 초경량(turbo, 1.15Mbps)
+            # - 활성 카메라 3대 또는 동시 인코딩 큐 >= 3 또는 인코딩 지연 > 165ms -> 균형(balanced, 2.2Mbps)
+            # - 단일·2캠 여유 상태 -> 고화질(high, 4.5Mbps)
+            if active_streams >= 7 or inflight >= 8 or ewma > 320.0:
+                chosen = "ultra_low"
+            elif active_streams >= 4 or inflight >= 5 or ewma > 230.0:
                 chosen = "turbo"
-            elif active_streams >= 3 or inflight >= 3 or ewma > 280.0:
+            elif active_streams >= 3 or inflight >= 3 or ewma > 165.0:
                 chosen = "balanced"
             else:
                 chosen = "high"
@@ -830,11 +838,11 @@ class FluidStreamHostEngine:
                 self.plan_cache[cache_key] = full_plan
                 if hdr_bytes:
                     self.header_lru[sig] = hdr_bytes
-                    while len(self.header_lru) > 48:
+                    while len(self.header_lru) > 220:
                         self.header_lru.popitem(last=False)
                 if aux_bin is not None:
                     self.aux_index_lru[sig] = self._parse_aux_bin(aux_bin)
-                    while len(self.aux_index_lru) > 96:
+                    while len(self.aux_index_lru) > 220:
                         self.aux_index_lru.popitem(last=False)
             return full_plan
         finally:
@@ -859,7 +867,7 @@ class FluidStreamHostEngine:
             raw = p_hdr.read_bytes()
             with self.meta_lock:
                 self.header_lru[sig] = raw
-                while len(self.header_lru) > 48:
+                while len(self.header_lru) > 220:
                     self.header_lru.popitem(last=False)
             return raw
         return b""
@@ -891,7 +899,7 @@ class FluidStreamHostEngine:
             idx_pair = self._parse_aux_bin(raw_aux)
             with self.meta_lock:
                 self.aux_index_lru[sig] = idx_pair
-                while len(self.aux_index_lru) > 96:
+                while len(self.aux_index_lru) > 220:
                     self.aux_index_lru.popitem(last=False)
 
         starts, segs = idx_pair
@@ -981,6 +989,7 @@ class FluidStreamHostEngine:
             self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_high.hsgp",
             self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_balanced.hsgp",
             self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_turbo.hsgp",
+            self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_ultra_low.hsgp",
         ]
         for cand in any_candidates:
             if cand.is_file():
@@ -1015,9 +1024,8 @@ class FluidStreamHostEngine:
             start_ts = start_frame * plan["frame_dur"]
             tmp_out = self.gop_cache_dir / f".tmp_{file_hash}_{gop_index}_{threading.get_ident()}.hsgp"
 
-            # 포그라운드 재생 요청과 백그라운드 프리페치 워커 분리로 스크러빙 선점 보장
-            affinity = f"{file_path}:{'bg' if is_prefetch else 'fg'}"
-            worker = self._pick_worker(affinity_key=affinity)
+            # 포그라운드 재생과 선행 프리페치가 반드시 동일 워커의 열린 Warm AVAssetReader 스트림을 공유하도록 파일 기준 라우팅 고정!
+            worker = self._pick_worker(affinity_key=str(file_path))
             res = worker.request(
                 {
                     "cmd": "gop",

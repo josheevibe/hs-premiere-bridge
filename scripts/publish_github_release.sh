@@ -71,11 +71,11 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — 호스트 무응답(tccd 적체) 원천 차단 및 실시간 스트리밍 안정화\n\n"
-    "- **호스트 macOS tccd 적체 및 앱 먹통 해결:** 단일 스레드 TCC 서킷 브레이커(`HostTCCDomainGuard`) 및 비동기 백그라운드 권한 감지로 시스템 먹통 원천 차단\n"
-    "- **고정 서명 식별자(`designated => identifier`) 적용:** 버전 업데이트 후에도 사용자가 허용한 NAS·데스크탑·문서 폴더 접근 권한 영구 유지\n"
-    "- **고동시성 TCP 백로그(`listen(256)`) 및 Keep-Alive 타임아웃 적용:** 멀티캠 동시 접속 시 연결 리셋(`Errno 54`) 및 유휴 소켓 누수 차단\n"
-    "- **카메라 MP4/MOV 순수 오디오 패킹(160배 대역폭 절감) 및 11트랙 WAV 256KB 초저지연 시크 포함**"
+    f"## HS Premiere Bridge {tag} — 0.45 Mbps 극초경량 멀티캠 가속 & 네이티브 경로 1:1 호환\n\n"
+    "- **0.45 Mbps 극초경량 멀티캠 극속 티어(`ultra_low`) 추가:** 8~14캠 동시 재생 시 GOP 패킷 용량을 기존 대비 약 65~70% 추가 절감\n"
+    "- **10워커 병렬화 & Warm AVAssetReader 스트림 통합:** 재생·프리페치 워커 분리로 NAS 리더가 끊기던 병목 제거 및 근거리 스킵 드레인으로 연속 시크 3.6배 가속\n"
+    "- **177개 클립 가상 헤더 14.1배 실시간 압축(`117MB -> 8.3MB`):** 멀티캠 프로젝트 로딩 및 빈 전환 응답 대폭 단축\n"
+    "- **Premiere 네이티브 경로(`/Volumes/NAS/...`) 원형 보존:** 리모트에서 동일 경로 미러 활성화 시 Premiere 내부 File Path까지 호스트 네이티브 경로 그대로 유지"
 )
 
 try:

@@ -66,7 +66,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.2.1"
+DAEMON_VERSION = "3.3.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -547,7 +547,7 @@ class BridgeState:
         self.fluid_host = FluidStreamHostEngine(
             state_dir=self.state_dir,
             engine_bin=locate_fluid_engine_binary(),
-            worker_count=6 if mode == "host" else 1,
+            worker_count=max(8, min(14, os.cpu_count() or 10)) if mode == "host" else 1,
         )
         self.virtual_drive = VirtualDriveManager(self.state_dir)
         self.updater = UpdateManager(self.state_dir)
@@ -672,7 +672,10 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "/api/status",
                 "/api/auth/info",
                 "/api/auth/users",
+                "/api/host/recheck-permissions",
                 "/api/fluid/telemetry",
+                "/api/fluid/plan",
+                "/api/fluid/header",
                 "/api/fluid/gop",
                 "/api/fluid/aux",
                 "/api/fs/stream",
@@ -989,13 +992,25 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
 
             if route == "/api/fluid/header":
                 raw_p = (qs.get("path") or [""])[0]
+                use_z = (qs.get("z") or ["0"])[0] == "1"
                 _HOST_TCC_GUARD.ensure_accessible(raw_p)
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not found.is_file() or not is_allowed_host_fs_path(found):
                     self._send_json({"error": "유효하지 않은 영상 경로입니다.", "code": "ENOENT"}, status=404)
                     return
                 hdr_bytes = self.state.fluid_host.get_virtual_header_bytes(found)
-                self._send_bytes(hdr_bytes)
+                if use_z and len(hdr_bytes) >= 1024:
+                    comp = zlib.compress(hdr_bytes, level=1)
+                    if len(comp) < len(hdr_bytes):
+                        self._send_bytes(
+                            comp,
+                            extra_headers={
+                                "X-Bridge-Codec": "zlib",
+                                "X-Raw-Length": str(len(hdr_bytes)),
+                            },
+                        )
+                        return
+                self._send_bytes(hdr_bytes, extra_headers={"X-Bridge-Codec": "raw", "X-Raw-Length": str(len(hdr_bytes))})
                 return
 
             if route == "/api/fluid/gop":
