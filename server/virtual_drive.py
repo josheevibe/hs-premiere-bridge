@@ -1,0 +1,2590 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+HS Premiere Bridge v3.1.0 — Rock-Solid Bidirectional Finder Virtual Drive & Fluid Stream Client (`virtual_drive.py`)
+
+핵심 안정화 아키텍처 (v3.1.0):
+1) 파일 크기 불변성 보장 (Zero-Oscillation VirtualNode Invariant):
+   - 한 번 확정된 영상(`virtual_size`) 및 `.prproj` 크기가 디렉토리 캐시 갱신 시 원본 크기로 되돌아가지 않도록 영구 고정하여
+     macOS 커널 Unified Buffer Cache(`ubc_setsize`) 초기화 및 오디오 트랙 EOF 절단을 원천 차단.
+   - `READDIRPLUS`에서 아직 크기가 확정되지 않은 대용량 영상은 RFC 1813 표준 `attributes_follow=False`로 응답해
+     실제 접근(`LOOKUP`) 시점에만 정확한 가상 크기를 최초 1회 등록.
+2) HTTP/1.1 Keep-Alive 영구 커넥션 풀(`HostKeepAlivePool`) + 전 계층 Singleflight 중복 요청 병합:
+   - 매 요청마다 TCP/TLS 핸드셰이크를 반복하던 문제를 제거하고 `TCP_NODELAY` 소켓 풀을 재사용.
+   - macOS 커널 미리읽기 스레드 8~16개가 동일 `.wav`/`.pek`/헤더/플랜 블록을 동시 요청해도 단 1회 네트워크 전송으로 병합.
+3) 순차 재생 감지형 스마트 프리페치 (Sequential-Only Smart Prefetch):
+   - 파인더 아이콘이나 Premiere 빈 썸네일용 1프레임 단독 탐색 시에는 불필요한 `+4 GOP` 백그라운드 인코딩을 차단하고,
+     실제 타임라인 연속 재생(`GOP k -> GOP k+1`)이 감지될 때만 선행 프리페치를 가동해 호스트 부하를 1/6로 절감.
+4) 이중 우선순위 스레드 풀(`_meta_pool` / `_io_pool`) + 하드 인터럽트 마운트(`intr`, No `soft`) + Spotlight 인덱싱 원천 차단:
+   - 대용량 영상/오디오 읽기가 몰려도 파인더 탐색(`GETATTR`/`LOOKUP`/`READDIR`)은 전용 고속 메타데이터 풀에서 즉시 응답.
+   - `/.metadata_never_index` 가상 파일을 기본 노출해 macOS Spotlight가 원격 NAS 전체를 백그라운드 크롤링하는 현상을 차단.
+   - macOS `._*` AppleDouble 메타파일 쓰기는 로컬 메모리에서만 처리해 호스트 NAS 오염과 불필요한 WAN 왕복을 제거.
+"""
+
+import collections
+import concurrent.futures
+import gzip
+import hashlib
+import http.client
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import struct
+import subprocess
+import threading
+import time
+import unicodedata
+import urllib.parse
+from pathlib import Path
+from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
+
+from fluid_stream_server import (
+    FULL_GOP_SLOT_BYTES,
+    GOP_FRAMES,
+    IDR_SLOT_BYTES,
+    P_SLOT_BYTES,
+    PASSTHROUGH_MAX_BYTES,
+    STREAMABLE_EXTENSIONS,
+    unpack_and_pad_gop_packet,
+)
+
+# ==================== ONC-RPC / MOUNTv3 / NFSv3 프로토콜 상수 ====================
+
+RPC_CALL = 0
+RPC_REPLY = 1
+MSG_ACCEPTED = 0
+SUCCESS = 0
+PROG_UNAVAIL = 1
+PROC_UNAVAIL = 3
+
+MOUNT_PROG = 100005
+MOUNT_VERS = 3
+MNTPROC_NULL = 0
+MNTPROC_MNT = 1
+MNTPROC_UMNT = 3
+
+NFS_PROG = 100003
+NFS_VERS = 3
+NFSPROC3_NULL = 0
+NFSPROC3_GETATTR = 1
+NFSPROC3_SETATTR = 2
+NFSPROC3_LOOKUP = 3
+NFSPROC3_ACCESS = 4
+NFSPROC3_READ = 6
+NFSPROC3_WRITE = 7
+NFSPROC3_CREATE = 8
+NFSPROC3_MKDIR = 9
+NFSPROC3_REMOVE = 12
+NFSPROC3_RENAME = 14
+NFSPROC3_READDIR = 16
+NFSPROC3_READDIRPLUS = 17
+NFSPROC3_FSSTAT = 18
+NFSPROC3_FSINFO = 19
+NFSPROC3_PATHCONF = 20
+NFSPROC3_COMMIT = 21
+
+NFS3_OK = 0
+NFS3ERR_PERM = 1
+NFS3ERR_NOENT = 2
+NFS3ERR_IO = 5
+NFS3ERR_ACCES = 13
+NFS3ERR_EXIST = 17
+NFS3ERR_NOTDIR = 20
+NFS3ERR_ISDIR = 21
+NFS3ERR_INVAL = 22
+NFS3ERR_ROFS = 30
+NFS3ERR_STALE = 70
+NFS3ERR_NOTSUPP = 10004
+
+NF3REG = 1
+NF3DIR = 2
+
+RAW_BLOCK_SIZE = 2 * 1024 * 1024  # 2MB (오디오/일반 대용량 파일 Range 블록)
+DISK_CACHE_MAX_BYTES = 16 * 1024 * 1024 * 1024  # 16GB 로컬 SSD 캐시
+UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # 8MB 쓰기 업로드 청크
+FLUID_PREFETCH_AHEAD_GOPS = 4  # 연속 재생 확정 시 +2.0초(4 GOP) 선행 프리페치
+DIR_CACHE_TTL_SEC = 45.0  # 로컬 쓰기 시 즉시 갱신되므로 45초 캐시로 파인더 반응속도 극대화
+
+BRIDGE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeFluid/3.1"
+
+SYNTHETIC_INDEX_BLOCKERS = {
+    ".metadata_never_index",
+    ".com.apple.timemachine.donotpresent",
+}
+MACOS_JUNK_PREFIXES = (".Spotlight-", ".Trashes", ".fseventsd", ".TemporaryItems")
+MACOS_JUNK_NAMES = {
+    ".DS_Store",
+    ".localized",
+    "Icon\r",
+}
+AUDIO_PREFETCH_EXTENSIONS = {".wav", ".aif", ".aiff", ".mp3", ".m4a", ".aac", ".flac"}
+
+PREMIERE_MAJOR_TO_XML_VER: Dict[int, int] = {
+    12: 35,
+    13: 36,
+    14: 38,
+    15: 39,
+    22: 40,
+    23: 41,
+    24: 42,
+    25: 43,
+    26: 44,
+}
+
+
+# ==================== 동시 중복 요청 병합기 (Singleflight) & HTTP/1.1 Keep-Alive 풀 ====================
+
+
+class SingleflightGroup:
+    """동일 키에 대한 수십 개의 동시 커널 요청을 단 1회의 실행으로 병합해 중복 WAN 다운로드를 100% 차단한다."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._calls: Dict[str, List[Any]] = {}  # key -> [Event, result, exc]
+
+    def do(self, key: str, fn: Callable[[], Any]) -> Any:
+        with self._lock:
+            existing = self._calls.get(key)
+            if existing is not None:
+                ev = existing[0]
+                leader = False
+            else:
+                ev = threading.Event()
+                existing = [ev, None, None]
+                self._calls[key] = existing
+                leader = True
+
+        if not leader:
+            ev.wait(timeout=35.0)
+            if existing[2] is not None:
+                raise existing[2]
+            return existing[1]
+
+        try:
+            res = fn()
+            existing[1] = res
+            return res
+        except BaseException as exc:
+            existing[2] = exc
+            raise
+        finally:
+            with self._lock:
+                self._calls.pop(key, None)
+            ev.set()
+
+
+class HostKeepAlivePool:
+    """호스트 맥과의 TCP/TLS 소켓을 영구 재사용(HTTP/1.1 Keep-Alive + TCP_NODELAY)하는 스레드 안전 커넥션 풀."""
+
+    def __init__(self, max_per_origin: int = 28) -> None:
+        self.max_per_origin = max_per_origin
+        self._lock = threading.Lock()
+        self._pools: Dict[Tuple[str, str, int], Deque[http.client.HTTPConnection]] = {}
+        cafile = "/etc/ssl/cert.pem"
+        self._ssl_ctx = ssl.create_default_context(cafile=cafile) if os.path.isfile(cafile) else ssl.create_default_context()
+
+    def close_all(self) -> None:
+        with self._lock:
+            queues = list(self._pools.values())
+            self._pools.clear()
+        for q in queues:
+            while q:
+                conn = q.popleft()
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    def _checkout(self, scheme: str, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        key = (scheme, host, port)
+        with self._lock:
+            q = self._pools.get(key)
+            while q:
+                conn = q.pop()
+                if getattr(conn, "sock", None) is not None:
+                    try:
+                        conn.sock.settimeout(timeout)
+                        return conn
+                    except OSError:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=self._ssl_ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.connect()
+        if conn.sock is not None:
+            try:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+        return conn
+
+    def _checkin(self, scheme: str, host: str, port: int, conn: http.client.HTTPConnection) -> None:
+        if getattr(conn, "sock", None) is None:
+            return
+        key = (scheme, host, port)
+        with self._lock:
+            q = self._pools.setdefault(key, collections.deque())
+            if len(q) < self.max_per_origin:
+                q.append(conn)
+                return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def request(
+        self,
+        base_url: str,
+        route: str,
+        method: str = "GET",
+        token: str = "",
+        body: Optional[bytes] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = 25.0,
+    ) -> Tuple[int, Dict[str, str], bytes]:
+        if not base_url:
+            raise IOError("호스트 연결 주소가 비어 있습니다.")
+        parsed = urllib.parse.urlsplit(base_url.rstrip("/"))
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        base_path = parsed.path.rstrip("/")
+        full_path = f"{base_path}{route}" if route.startswith("/") else f"{base_path}/{route}"
+
+        headers: Dict[str, str] = {
+            "User-Agent": BRIDGE_UA,
+            "Connection": "keep-alive",
+        }
+        if token:
+            headers["X-Bridge-Token"] = token
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+            if "Content-Type" not in (extra_headers or {}):
+                headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        last_exc: Optional[BaseException] = None
+        for attempt in (0, 1):
+            conn: Optional[http.client.HTTPConnection] = None
+            try:
+                conn = self._checkout(scheme, host, port, timeout)
+                conn.request(method, full_path, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+                status = resp.status
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                conn_hdr = resp_headers.get("connection", "").lower()
+                if conn_hdr == "close" or resp.will_close:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                else:
+                    self._checkin(scheme, host, port, conn)
+
+                if status in (401, 403):
+                    msg = f"호스트 접근 권한 없음 (HTTP {status})"
+                    try:
+                        msg = json.loads(raw.decode("utf-8")).get("error") or msg
+                    except Exception:
+                        pass
+                    raise PermissionError(msg)
+                if status == 404:
+                    msg = f"호스트 경로 없음: {route}"
+                    try:
+                        msg = json.loads(raw.decode("utf-8")).get("error") or msg
+                    except Exception:
+                        pass
+                    raise FileNotFoundError(msg)
+                if status >= 400:
+                    msg = f"호스트 오류 (HTTP {status})"
+                    try:
+                        msg = json.loads(raw.decode("utf-8")).get("error") or msg
+                    except Exception:
+                        pass
+                    raise IOError(msg)
+                return status, resp_headers, raw
+            except (PermissionError, FileNotFoundError):
+                raise
+            except (http.client.HTTPException, OSError, TimeoutError) as exc:
+                last_exc = exc
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                if attempt == 0:
+                    continue
+        raise IOError(f"호스트 통신 오류: {last_exc}")
+
+
+# ==================== Premiere .prproj 투명 경로 변환 ====================
+
+
+def detect_local_premiere_major() -> Optional[int]:
+    apps_dir = Path("/Applications")
+    best: Optional[int] = None
+    if not apps_dir.is_dir():
+        return None
+    year_map = {2018: 12, 2019: 13, 2020: 14, 2021: 15, 2022: 22, 2023: 23, 2024: 24, 2025: 25, 2026: 26}
+    for entry in apps_dir.glob("Adobe Premiere Pro*"):
+        m = re.search(r"(20\d{2})", entry.name)
+        if m:
+            maj = year_map.get(int(m.group(1)))
+            if maj and (best is None or maj > best):
+                best = maj
+    return best
+
+
+def is_temp_adobe_cache(p: str) -> bool:
+    low = p.lower()
+    return (
+        ".prv/" in low
+        or "adobe premiere pro video previews" in low
+        or "adobe premiere pro audio previews" in low
+        or "media cache files" in low
+        or ".pek" in low
+        or ".cfa" in low
+    )
+
+
+def translate_prproj_bytes_on_read(
+    raw_bytes: bytes,
+    mount_point: Path,
+    target_premiere_major: Optional[int] = None,
+) -> bytes:
+    """마운트 드라이브에서 .prproj 를 열 때 호스트 경로(/Volumes/..., /Users/...)를 마운트 경로로 실시간 매핑."""
+    is_gz = raw_bytes[:2] == b"\x1f\x8b"
+    try:
+        xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
+        xml_text = xml_bytes.decode("utf-8", errors="surrogateescape")
+    except Exception:
+        return raw_bytes
+
+    mp_prefix = str(mount_point).rstrip("/")
+    tag_re = re.compile(r"<(ActualMediaFilePath|FilePath|MediaFileHistory0)>([^<\r\n]+)</\1>")
+
+    def _map_tag(m: re.Match) -> str:
+        tag, val = m.group(1), m.group(2)
+        if is_temp_adobe_cache(val) or val.startswith(mp_prefix + "/"):
+            return m.group(0)
+        if val.startswith("/Volumes/") or val.startswith("/Users/"):
+            return f"<{tag}>{mp_prefix}{val}</{tag}>"
+        return m.group(0)
+
+    new_xml = tag_re.sub(_map_tag, xml_text)
+
+    if target_premiere_major is not None and target_premiere_major in PREMIERE_MAJOR_TO_XML_VER:
+        target_ver = PREMIERE_MAJOR_TO_XML_VER[target_premiere_major]
+        m_ver = re.search(r'(<PremiereData\b[^>]*\bVersion=")(\d+)(")', new_xml)
+        if m_ver and int(m_ver.group(2)) > target_ver:
+            new_xml = new_xml[: m_ver.start()] + f"{m_ver.group(1)}{target_ver}{m_ver.group(3)}" + new_xml[m_ver.end() :]
+
+    out = new_xml.encode("utf-8", errors="surrogateescape")
+    return gzip.compress(out, compresslevel=1) if is_gz else out
+
+
+def restore_prproj_bytes_on_write(raw_bytes: bytes, mount_point: Path) -> bytes:
+    """Premiere Pro 에서 Cmd+S 로 .prproj 를 저장할 때 가상 마운트 접두사를 걷어내 호스트 원본 경로(/Volumes/..., /Users/...)로 100% 복원."""
+    is_gz = raw_bytes[:2] == b"\x1f\x8b"
+    try:
+        xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
+        xml_text = xml_bytes.decode("utf-8", errors="surrogateescape")
+    except Exception:
+        return raw_bytes
+
+    prefixes: List[str] = []
+    mp_str = str(mount_point).rstrip("/")
+    if mp_str:
+        prefixes.append(mp_str)
+        try:
+            res_str = str(mount_point.resolve()).rstrip("/")
+            if res_str and res_str != mp_str:
+                prefixes.append(res_str)
+        except OSError:
+            pass
+
+    tag_re = re.compile(r"<(ActualMediaFilePath|FilePath|MediaFileHistory0)>([^<\r\n]+)</\1>")
+
+    def _unmap_tag(m: re.Match) -> str:
+        tag, val = m.group(1), m.group(2)
+        for pfx in prefixes:
+            if val.startswith(pfx + "/"):
+                return f"<{tag}>{val[len(pfx):]}</{tag}>"
+        m_gen = re.match(r"^.+?/HS_HostDrive/[^/]+(/(?:Volumes|Users)/.+)$", val)
+        if m_gen:
+            return f"<{tag}>{m_gen.group(1)}</{tag}>"
+        return m.group(0)
+
+    restored_xml = tag_re.sub(_unmap_tag, xml_text)
+    out = restored_xml.encode("utf-8", errors="surrogateescape")
+    return gzip.compress(out, compresslevel=1) if is_gz else out
+
+
+# ==================== XDR 직렬화 / 역직렬화 ====================
+
+
+class XDRReader:
+    def __init__(self, data: bytes, offset: int = 0):
+        self.data = data
+        self.pos = offset
+
+    def unpack_uint(self) -> int:
+        val = struct.unpack(">I", self.data[self.pos : self.pos + 4])[0]
+        self.pos += 4
+        return val
+
+    def unpack_uint64(self) -> int:
+        val = struct.unpack(">Q", self.data[self.pos : self.pos + 8])[0]
+        self.pos += 8
+        return val
+
+    def unpack_opaque(self) -> bytes:
+        length = self.unpack_uint()
+        raw = self.data[self.pos : self.pos + length]
+        pad = (4 - (length % 4)) % 4
+        self.pos += length + pad
+        return raw
+
+    def unpack_string(self) -> str:
+        return self.unpack_opaque().decode("utf-8", errors="surrogateescape")
+
+    def skip_sattr3(self) -> Optional[int]:
+        new_size: Optional[int] = None
+        if self.unpack_uint():
+            self.unpack_uint()
+        if self.unpack_uint():
+            self.unpack_uint()
+        if self.unpack_uint():
+            self.unpack_uint()
+        if self.unpack_uint():
+            new_size = self.unpack_uint64()
+        atime_how = self.unpack_uint()
+        if atime_how == 2:
+            self.unpack_uint()
+            self.unpack_uint()
+        mtime_how = self.unpack_uint()
+        if mtime_how == 2:
+            self.unpack_uint()
+            self.unpack_uint()
+        return new_size
+
+
+class XDRWriter:
+    def __init__(self) -> None:
+        self.parts: List[bytes] = []
+
+    def pack_uint(self, val: int) -> None:
+        self.parts.append(struct.pack(">I", val & 0xFFFFFFFF))
+
+    def pack_bool(self, val: bool) -> None:
+        self.parts.append(b"\x00\x00\x00\x01" if val else b"\x00\x00\x00\x00")
+
+    def pack_uint64(self, val: int) -> None:
+        self.parts.append(struct.pack(">Q", val & 0xFFFFFFFFFFFFFFFF))
+
+    def pack_opaque(self, raw: bytes) -> None:
+        length = len(raw)
+        pad = (4 - (length % 4)) % 4
+        self.parts.append(struct.pack(">I", length))
+        self.parts.append(raw)
+        if pad:
+            self.parts.append(b"\x00" * pad)
+
+    def pack_fixed(self, raw: bytes) -> None:
+        self.parts.append(raw)
+
+    def pack_string(self, s: str) -> None:
+        self.pack_opaque(s.encode("utf-8", errors="surrogateescape"))
+
+    def getvalue(self) -> bytes:
+        return b"".join(self.parts)
+
+
+# ==================== 리모트 로컬 Fluid GOP & 블록 캐시 (전 계층 Singleflight + 순차 재생 전용 프리페치) ====================
+
+
+class RemoteFluidCache:
+    def __init__(self, cache_dir: Path, http_pool: HostKeepAlivePool):
+        self.cache_dir = cache_dir
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.staging_dir = cache_dir.parent / "write_staging"
+        self.staging_dir.mkdir(parents=True, exist_ok=True)
+        self.http_pool = http_pool
+        self.sf = SingleflightGroup()
+
+        self.lock = threading.Lock()
+        self.ram_gops: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+        self.ram_blocks: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+        self.plan_cache: Dict[str, Dict[str, Any]] = {}
+        self.header_cache: Dict[str, bytes] = {}
+
+        # host_path -> (last_gop, gen_id, sequential_streak)
+        self.seek_gen_by_file: Dict[str, Tuple[int, int, int]] = {}
+        # host_path -> last_audio_block_idx
+        self.audio_seq_by_file: Dict[str, int] = {}
+        self.prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="fluid_pf")
+
+        self.quality_policy: str = "auto"
+        self.last_host_tier: str = "high"
+        self.last_encode_ms: float = 0.0
+        self.cache_hits: int = 0
+        self.network_gops: int = 0
+        self.network_bytes: int = 0
+
+    def clear(self) -> None:
+        with self.lock:
+            self.ram_gops.clear()
+            self.ram_blocks.clear()
+            self.plan_cache.clear()
+            self.header_cache.clear()
+            self.seek_gen_by_file.clear()
+            self.audio_seq_by_file.clear()
+            self.cache_hits = 0
+            self.network_gops = 0
+            self.network_bytes = 0
+        for sub in self.cache_dir.glob("*"):
+            if sub.is_dir():
+                shutil.rmtree(sub, ignore_errors=True)
+            else:
+                sub.unlink(missing_ok=True)
+
+    def get_metrics(self) -> Dict[str, Any]:
+        disk_bytes = 0
+        disk_files = 0
+        try:
+            for root, _, files in os.walk(self.cache_dir):
+                for fn in files:
+                    if not fn.startswith("."):
+                        try:
+                            disk_bytes += (Path(root) / fn).stat().st_size
+                            disk_files += 1
+                        except OSError:
+                            pass
+        except OSError:
+            pass
+        with self.lock:
+            return {
+                "quality_policy": self.quality_policy,
+                "last_host_tier": self.last_host_tier,
+                "last_encode_ms": round(self.last_encode_ms, 1),
+                "disk_cache_bytes": disk_bytes,
+                "disk_cache_items": disk_files,
+                "cache_hits": self.cache_hits,
+                "network_gops": self.network_gops,
+                "network_bytes": self.network_bytes,
+            }
+
+    def _file_sig(self, host_url: str, host_path: str, orig_size: int, mtime: int) -> str:
+        raw = f"{host_url.rstrip('/')}|{host_path}|{orig_size}|{mtime}".encode("utf-8", errors="surrogateescape")
+        return hashlib.sha1(raw).hexdigest()[:20]
+
+    def _disk_item_path(self, key: str, ext: str) -> Path:
+        sub = self.cache_dir / key[:2]
+        sub.mkdir(parents=True, exist_ok=True)
+        return sub / f"{key}.{ext}"
+
+    def peek_cached_video_plan(
+        self, host_url: str, host_path: str, orig_size: int, mtime: int
+    ) -> Optional[Dict[str, Any]]:
+        """네트워크 호출 없이 로컬 RAM 또는 로컬 SSD 캐시에 이미 저장된 영상 플랜이 있으면 즉시 반환한다."""
+        if not host_url or not host_path:
+            return None
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            hit = self.plan_cache.get(sig)
+            if hit is not None:
+                return hit
+        pfile = self._disk_item_path(f"plan_{sig}", "json")
+        if pfile.is_file():
+            try:
+                plan = json.loads(pfile.read_text(encoding="utf-8"))
+                with self.lock:
+                    self.plan_cache[sig] = plan
+                return plan
+            except Exception:
+                return None
+        return None
+
+    def get_video_plan(self, host_url: str, token: str, host_path: str, orig_size: int, mtime: int) -> Dict[str, Any]:
+        cached = self.peek_cached_video_plan(host_url, host_path, orig_size, mtime)
+        if cached is not None:
+            return cached
+
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+
+        def _load() -> Dict[str, Any]:
+            again = self.peek_cached_video_plan(host_url, host_path, orig_size, mtime)
+            if again is not None:
+                return again
+            q = urllib.parse.urlencode({"path": host_path})
+            _, _, raw = self.http_pool.request(host_url, f"/api/fluid/plan?{q}", token=token, timeout=18.0)
+            plan = json.loads(raw.decode("utf-8"))
+            pfile = self._disk_item_path(f"plan_{sig}", "json")
+            tmp = pfile.parent / f".tmp_{pfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(pfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.plan_cache[sig] = plan
+            return plan
+
+        return self.sf.do(f"plan:{sig}", _load)
+
+    def get_video_header(self, host_url: str, token: str, host_path: str, orig_size: int, mtime: int) -> bytes:
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            hit = self.header_cache.get(sig)
+            if hit:
+                return hit
+
+        hfile = self._disk_item_path(f"hdr_{sig}", "bin")
+        if hfile.is_file():
+            try:
+                raw = hfile.read_bytes()
+                if raw:
+                    with self.lock:
+                        self.header_cache[sig] = raw
+                    return raw
+            except OSError:
+                pass
+
+        def _load_hdr() -> bytes:
+            with self.lock:
+                hit2 = self.header_cache.get(sig)
+                if hit2:
+                    return hit2
+            if hfile.is_file():
+                try:
+                    raw2 = hfile.read_bytes()
+                    if raw2:
+                        with self.lock:
+                            self.header_cache[sig] = raw2
+                        return raw2
+                except OSError:
+                    pass
+            q = urllib.parse.urlencode({"path": host_path})
+            _, _, raw_hdr = self.http_pool.request(host_url, f"/api/fluid/header?{q}", token=token, timeout=22.0)
+            tmp = hfile.parent / f".tmp_{hfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_bytes(raw_hdr)
+                tmp.replace(hfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            with self.lock:
+                if len(self.header_cache) > 64:
+                    self.header_cache.clear()
+                self.header_cache[sig] = raw_hdr
+                self.network_bytes += len(raw_hdr)
+            return raw_hdr
+
+        return self.sf.do(f"hdr:{sig}", _load_hdr)
+
+    def _fetch_padded_gop(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        plan: Dict[str, Any],
+        gop_idx: int,
+        is_prefetch: bool = False,
+        expected_gen: Optional[int] = None,
+    ) -> bytes:
+        if expected_gen is not None:
+            with self.lock:
+                cur_state = self.seek_gen_by_file.get(host_path)
+                if cur_state and cur_state[1] != expected_gen:
+                    return b""
+
+        sig = self._file_sig(host_url, host_path, plan["orig_size"], plan["mtime"])
+        gkey = f"gop_{sig}_{gop_idx:06d}"
+        start_frame = gop_idx * GOP_FRAMES
+        expected_frames = min(GOP_FRAMES, plan["total_frames"] - start_frame)
+
+        with self.lock:
+            ram_hit = self.ram_gops.get(gkey)
+            if ram_hit is not None:
+                self.ram_gops.move_to_end(gkey)
+                self.cache_hits += 1
+                return ram_hit
+
+        dfile = self._disk_item_path(gkey, "hsgp")
+        if dfile.is_file():
+            try:
+                pkt = dfile.read_bytes()
+                padded = unpack_and_pad_gop_packet(pkt, expected_frames)
+                with self.lock:
+                    self.ram_gops[gkey] = padded
+                    while len(self.ram_gops) > 40:
+                        self.ram_gops.popitem(last=False)
+                    self.cache_hits += 1
+                return padded
+            except Exception:
+                dfile.unlink(missing_ok=True)
+
+        def _download_gop() -> bytes:
+            with self.lock:
+                hit2 = self.ram_gops.get(gkey)
+                if hit2 is not None:
+                    return hit2
+            if dfile.is_file():
+                try:
+                    return unpack_and_pad_gop_packet(dfile.read_bytes(), expected_frames)
+                except Exception:
+                    dfile.unlink(missing_ok=True)
+
+            q = urllib.parse.urlencode(
+                {
+                    "path": host_path,
+                    "gop": str(gop_idx),
+                    "policy": self.quality_policy,
+                    "pf": "1" if is_prefetch else "0",
+                }
+            )
+            _, resp_hdrs, pkt = self.http_pool.request(host_url, f"/api/fluid/gop?{q}", token=token, timeout=28.0)
+            tier_hdr = resp_hdrs.get("x-fluid-tier") or ""
+            ms_hdr = resp_hdrs.get("x-fluid-encode-ms") or ""
+
+            padded = unpack_and_pad_gop_packet(pkt, expected_frames)
+            tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_bytes(pkt)
+                tmp.replace(dfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+
+            with self.lock:
+                if tier_hdr:
+                    self.last_host_tier = tier_hdr
+                if ms_hdr:
+                    try:
+                        self.last_encode_ms = float(ms_hdr)
+                    except ValueError:
+                        pass
+                self.network_gops += 1
+                self.network_bytes += len(pkt)
+                self.ram_gops[gkey] = padded
+                while len(self.ram_gops) > 40:
+                    self.ram_gops.popitem(last=False)
+            return padded
+
+        return self.sf.do(f"gop:{gkey}", _download_gop)
+
+    def _fetch_single_raw_block(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        sig: str,
+        orig_size: int,
+        b_idx: int,
+    ) -> bytes:
+        bkey = f"raw_{sig}_{b_idx:06d}"
+        b_start = b_idx * RAW_BLOCK_SIZE
+        b_end = min(orig_size - 1, b_start + RAW_BLOCK_SIZE - 1)
+        exp_len = b_end - b_start + 1
+
+        with self.lock:
+            hit = self.ram_blocks.get(bkey)
+            if hit is not None and len(hit) == exp_len:
+                self.ram_blocks.move_to_end(bkey)
+                self.cache_hits += 1
+                return hit
+
+        dfile = self._disk_item_path(bkey, "blk")
+        if dfile.is_file():
+            try:
+                d_raw = dfile.read_bytes()
+                if len(d_raw) == exp_len:
+                    with self.lock:
+                        self.ram_blocks[bkey] = d_raw
+                        while len(self.ram_blocks) > 32:
+                            self.ram_blocks.popitem(last=False)
+                        self.cache_hits += 1
+                    return d_raw
+            except OSError:
+                pass
+
+        def _download_blk() -> bytes:
+            with self.lock:
+                hit2 = self.ram_blocks.get(bkey)
+                if hit2 is not None and len(hit2) == exp_len:
+                    return hit2
+            if dfile.is_file():
+                try:
+                    d_raw2 = dfile.read_bytes()
+                    if len(d_raw2) == exp_len:
+                        return d_raw2
+                except OSError:
+                    pass
+
+            q = urllib.parse.urlencode({"path": host_path})
+            extra = {} if (b_start == 0 and exp_len == orig_size) else {"Range": f"bytes={b_start}-{b_end}"}
+            _, _, blk_data = self.http_pool.request(
+                host_url,
+                f"/api/fs/stream?{q}",
+                token=token,
+                extra_headers=extra,
+                timeout=28.0,
+            )
+            tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_bytes(blk_data)
+                tmp.replace(dfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.network_bytes += len(blk_data)
+                self.ram_blocks[bkey] = blk_data
+                while len(self.ram_blocks) > 32:
+                    self.ram_blocks.popitem(last=False)
+            return blk_data
+
+        return self.sf.do(f"blk:{bkey}", _download_blk)
+
+    def read_raw_range(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        offset: int,
+        count: int,
+    ) -> bytes:
+        if offset >= orig_size or count <= 0:
+            return b""
+        end_off = min(orig_size, offset + count)
+        first_blk = offset // RAW_BLOCK_SIZE
+        last_blk = (end_off - 1) // RAW_BLOCK_SIZE
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+
+        out = bytearray()
+        for b_idx in range(first_blk, last_blk + 1):
+            b_start = b_idx * RAW_BLOCK_SIZE
+            blk_data = self._fetch_single_raw_block(host_url, token, host_path, sig, orig_size, b_idx)
+            s_in = max(0, offset - b_start)
+            e_in = min(len(blk_data), end_off - b_start)
+            if e_in > s_in:
+                out.extend(blk_data[s_in:e_in])
+
+        # 대용량 오디오 파일(.wav 등)이 실제로 순차 블록 진행 중일 때만 다음 2MB 블록 1개를 백그라운드 선행 프리페치
+        ext = Path(host_path).suffix.lower()
+        if orig_size > RAW_BLOCK_SIZE and ext in AUDIO_PREFETCH_EXTENSIONS:
+            should_pf_audio = False
+            next_blk = last_blk + 1
+            max_blk = (orig_size - 1) // RAW_BLOCK_SIZE
+            with self.lock:
+                prev_blk = self.audio_seq_by_file.get(host_path, -99)
+                if last_blk != prev_blk:
+                    self.audio_seq_by_file[host_path] = last_blk
+                    if last_blk == prev_blk + 1 and next_blk <= max_blk:
+                        should_pf_audio = True
+            if should_pf_audio:
+                self.prefetch_pool.submit(
+                    self._safe_prefetch_raw_block, host_url, token, host_path, sig, orig_size, next_blk
+                )
+
+        return bytes(out)
+
+    def _safe_prefetch_raw_block(
+        self, host_url: str, token: str, host_path: str, sig: str, orig_size: int, b_idx: int
+    ) -> None:
+        try:
+            self._fetch_single_raw_block(host_url, token, host_path, sig, orig_size, b_idx)
+        except Exception:
+            pass
+
+    def read_virtual_video(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        offset: int,
+        count: int,
+    ) -> bytes:
+        plan = self.get_video_plan(host_url, token, host_path, orig_size, mtime)
+        if plan.get("mode") != "fluid_jit":
+            return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+
+        v_size = plan["virtual_size"]
+        if offset >= v_size or count <= 0:
+            return b""
+        end_off = min(v_size, offset + count)
+        hdr_len = plan["header_len"]
+        vid_start = plan["video_data_start"]
+        raw_start = plan["raw_mirror_start"]
+        num_gops = plan["num_gops"]
+
+        out = bytearray()
+        cur = offset
+
+        # Zone A: Synthetic Virtual Header (ftyp + moov + 16B mdat header)
+        if cur < hdr_len:
+            hdr_bytes = self.get_video_header(host_url, token, host_path, orig_size, mtime)
+            seg_end = min(end_off, hdr_len)
+            out.extend(hdr_bytes[cur:seg_end])
+            cur = seg_end
+
+        # Zone B: Fluid Real-Time Hardware Encoded GOP Slots
+        if cur < end_off and cur < raw_start:
+            zone_end = min(end_off, raw_start)
+            first_gop = max(0, (cur - vid_start) // FULL_GOP_SLOT_BYTES)
+            last_gop = min(num_gops - 1, (zone_end - 1 - vid_start) // FULL_GOP_SLOT_BYTES)
+
+            # 순차 재생 여부 판정 (파인더 QuickLook이나 Premiere 썸네일 단독 1프레임 스캔 시에는 불필요한 +4 GOP 프리페치 원천 차단!)
+            should_prefetch = False
+            with self.lock:
+                prev_gop, prev_gen, prev_streak = self.seek_gen_by_file.get(host_path, (-100, 0, 0))
+                if first_gop == prev_gop and last_gop == prev_gop:
+                    cur_gen = prev_gen
+                    cur_streak = prev_streak
+                elif 0 <= (first_gop - prev_gop) <= 2 and last_gop >= prev_gop:
+                    cur_gen = prev_gen
+                    cur_streak = prev_streak + 1
+                    should_prefetch = True
+                else:
+                    cur_gen = prev_gen + 1
+                    cur_streak = 0
+                self.seek_gen_by_file[host_path] = (last_gop, cur_gen, cur_streak)
+
+            for g_idx in range(first_gop, last_gop + 1):
+                gop_start_off = vid_start + g_idx * FULL_GOP_SLOT_BYTES
+                gop_bytes = self._fetch_padded_gop(host_url, token, host_path, plan, g_idx, is_prefetch=False)
+                s_in = max(0, cur - gop_start_off)
+                e_in = min(len(gop_bytes), zone_end - gop_start_off)
+                if e_in > s_in:
+                    out.extend(gop_bytes[s_in:e_in])
+                cur = gop_start_off + e_in
+
+            if should_prefetch:
+                for ahead in range(1, FLUID_PREFETCH_AHEAD_GOPS + 1):
+                    pf_gop = last_gop + ahead
+                    if pf_gop < num_gops:
+                        self.prefetch_pool.submit(
+                            self._safe_prefetch_gop, host_url, token, host_path, plan, pf_gop, cur_gen
+                        )
+
+        # Zone C: Original Audio (soun) & Timecode (tmcd) Raw Mirror
+        if cur < end_off and cur >= raw_start:
+            orig_off = cur - raw_start
+            orig_cnt = end_off - cur
+            out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, orig_off, orig_cnt))
+
+        return bytes(out)
+
+    def _safe_prefetch_gop(
+        self, host_url: str, token: str, host_path: str, plan: Dict[str, Any], gop_idx: int, gen: int
+    ) -> None:
+        try:
+            self._fetch_padded_gop(host_url, token, host_path, plan, gop_idx, is_prefetch=True, expected_gen=gen)
+        except Exception:
+            pass
+
+
+# ==================== 양방향 가상 파일 트리 (파일 크기 불변성 + AppleDouble 로컬 처리 + Spotlight 차단) ====================
+
+
+class VirtualNode:
+    def __init__(
+        self,
+        vpath: str,
+        host_path: str,
+        is_dir: bool,
+        orig_size: int,
+        virtual_size: int,
+        mtime: int,
+        fileid: int,
+        fh: bytes,
+        is_fluid_candidate: bool = False,
+        size_resolved: bool = True,
+        is_ephemeral: bool = False,
+        is_synthetic_ro: bool = False,
+    ):
+        self.vpath = vpath
+        self.host_path = host_path
+        self.is_dir = is_dir
+        self.orig_size = orig_size
+        self.virtual_size = virtual_size
+        self.mtime = mtime or int(time.time())
+        self.fileid = fileid
+        self.fh = fh
+        self.is_fluid_candidate = is_fluid_candidate
+        self.size_resolved = size_resolved
+        self.is_ephemeral = is_ephemeral
+        self.is_synthetic_ro = is_synthetic_ro
+
+
+class HostBidirectionalFS:
+    def __init__(
+        self,
+        get_conn_fn: Callable[[], Tuple[str, str]],
+        get_mount_point_fn: Callable[[], Path],
+        fluid_cache: RemoteFluidCache,
+        http_pool: HostKeepAlivePool,
+    ):
+        self.get_conn_fn = get_conn_fn
+        self.get_mount_point_fn = get_mount_point_fn
+        self.fluid_cache = fluid_cache
+        self.http_pool = http_pool
+        self.sf = SingleflightGroup()
+        self.local_premiere_major = detect_local_premiere_major()
+
+        self.lock = threading.RLock()
+        self.uid = os.getuid()
+        self.gid = os.getgid()
+        self.fsid = 0x4853464C55494433  # "HSFLUID3"
+
+        self.fh_to_node: Dict[bytes, VirtualNode] = {}
+        self.vpath_to_node: Dict[str, VirtualNode] = {}
+        self.dir_cache: Dict[str, Tuple[float, List[VirtualNode]]] = {}
+        self._roots_cache: Optional[Tuple[float, Dict[str, Any]]] = None
+
+        self.write_buffers: Dict[bytes, Tuple[Path, bool]] = {}
+        self.ephemeral_apple_double: Dict[Tuple[str, str], VirtualNode] = {}
+        self.ephemeral_bytes: Dict[bytes, bytearray] = {}
+        self.neg_dot_cache: Dict[str, float] = {}
+        self.prproj_read_cache: Dict[str, Tuple[int, int, bytes]] = {}
+
+        now = int(time.time())
+        self.root_node = self._register_node("/", "", True, 4096, 4096, now, size_resolved=True)
+        self._register_node("/Volumes", "", True, 4096, 4096, now, size_resolved=True)
+        self._register_node("/Users", "", True, 4096, 4096, now, size_resolved=True)
+        for sname in SYNTHETIC_INDEX_BLOCKERS:
+            self._register_node(f"/{sname}", "", False, 0, 0, now, size_resolved=True, is_synthetic_ro=True)
+
+    def reset_caches(self) -> None:
+        with self.lock:
+            self.dir_cache.clear()
+            self.prproj_read_cache.clear()
+            self.ephemeral_apple_double.clear()
+            self.ephemeral_bytes.clear()
+            self._roots_cache = None
+
+    def _make_fh_and_id(self, vpath: str) -> Tuple[bytes, int]:
+        if vpath == "/":
+            return b"\x00" * 15 + b"\x01", 1
+        digest = hashlib.sha1(vpath.encode("utf-8", errors="surrogateescape")).digest()[:16]
+        fid = struct.unpack(">Q", digest[:8])[0] & 0x7FFFFFFFFFFFFFFF
+        if fid <= 1:
+            fid += 2
+        return digest, fid
+
+    def _is_fluid_video_candidate(self, name: str, is_dir: bool, size: int) -> bool:
+        if is_dir or size <= PASSTHROUGH_MAX_BYTES:
+            return False
+        return Path(name).suffix.lower() in STREAMABLE_EXTENSIONS
+
+    def _ensure_node_size_resolved(self, node: VirtualNode) -> None:
+        if node.is_dir or node.size_resolved or node.is_ephemeral or node.is_synthetic_ro:
+            return
+        with self.lock:
+            if node.fh in self.write_buffers or node.size_resolved:
+                return
+        cname = node.vpath.rsplit("/", 1)[-1]
+        if cname.lower().endswith(".prproj") and node.host_path:
+            try:
+                data = self._load_translated_prproj(node.host_path, node.orig_size, node.mtime)
+                with self.lock:
+                    node.virtual_size = len(data)
+                    node.size_resolved = True
+            except Exception:
+                with self.lock:
+                    node.virtual_size = node.orig_size
+                    node.size_resolved = True
+            return
+
+        if self._is_fluid_video_candidate(cname, False, node.orig_size):
+            try:
+                host_url, token = self.get_conn_fn()
+                plan = self.fluid_cache.get_video_plan(host_url, token, node.host_path, node.orig_size, node.mtime)
+                with self.lock:
+                    node.virtual_size = int(plan.get("virtual_size") or node.orig_size)
+                    node.is_fluid_candidate = plan.get("mode") == "fluid_jit"
+                    node.size_resolved = True
+            except Exception:
+                with self.lock:
+                    node.virtual_size = node.orig_size
+                    node.is_fluid_candidate = False
+                    node.size_resolved = True
+            return
+
+        with self.lock:
+            node.size_resolved = True
+
+    def _register_node(
+        self,
+        vpath: str,
+        host_path: str,
+        is_dir: bool,
+        orig_size: int,
+        virtual_size: int,
+        mtime: int,
+        is_fluid: bool = False,
+        size_resolved: bool = True,
+        is_ephemeral: bool = False,
+        is_synthetic_ro: bool = False,
+    ) -> VirtualNode:
+        fh, fid = self._make_fh_and_id(vpath)
+        clean_orig = 4096 if is_dir else max(0, int(orig_size))
+        clean_virt = 4096 if is_dir else max(0, int(virtual_size))
+        clean_mtime = mtime or int(time.time())
+
+        with self.lock:
+            existing = self.fh_to_node.get(fh)
+            if existing is not None:
+                # 현재 로컬 쓰기 중인 파일 핸들은 절대 덮어쓰지 않음
+                if fh in self.write_buffers or existing.is_ephemeral:
+                    self.vpath_to_node[vpath] = existing
+                    return existing
+                # 원본 크기와 수정시각이 동일할 때, 이미 확정된 가상 크기(virtual_size)를 절대 원본 크기로 되돌리지 않음!
+                if existing.is_dir == is_dir and (
+                    is_dir or (existing.orig_size == clean_orig and existing.mtime == clean_mtime)
+                ):
+                    if host_path:
+                        existing.host_path = host_path
+                    if size_resolved and not existing.size_resolved:
+                        existing.virtual_size = clean_virt
+                        existing.is_fluid_candidate = is_fluid
+                        existing.size_resolved = True
+                    self.vpath_to_node[vpath] = existing
+                    return existing
+                # 실제 호스트 파일이 수정된 경우에만 갱신
+                existing.host_path = host_path
+                existing.is_dir = is_dir
+                existing.orig_size = clean_orig
+                existing.virtual_size = clean_virt
+                existing.mtime = clean_mtime
+                existing.is_fluid_candidate = is_fluid
+                existing.size_resolved = size_resolved
+                self.vpath_to_node[vpath] = existing
+                return existing
+
+            node = VirtualNode(
+                vpath=vpath,
+                host_path=host_path,
+                is_dir=is_dir,
+                orig_size=clean_orig,
+                virtual_size=clean_virt,
+                mtime=clean_mtime,
+                fileid=fid,
+                fh=fh,
+                is_fluid_candidate=is_fluid,
+                size_resolved=size_resolved,
+                is_ephemeral=is_ephemeral,
+                is_synthetic_ro=is_synthetic_ro,
+            )
+            self.fh_to_node[fh] = node
+            self.vpath_to_node[vpath] = node
+            return node
+
+    def _host_json(
+        self,
+        route: str,
+        method: str = "GET",
+        body: Optional[bytes] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
+        timeout: float = 20.0,
+    ) -> Dict[str, Any]:
+        host_url, token = self.get_conn_fn()
+        if not host_url:
+            raise IOError("호스트 연결 정보가 없습니다.")
+        _, _, raw = self.http_pool.request(
+            host_url,
+            route,
+            method=method,
+            token=token,
+            body=body,
+            extra_headers=extra_headers,
+            timeout=timeout,
+        )
+        return json.loads(raw.decode("utf-8"))
+
+    def _load_translated_prproj(self, host_path: str, orig_size: int, mtime: int) -> bytes:
+        with self.lock:
+            hit = self.prproj_read_cache.get(host_path)
+            if hit and hit[0] == mtime and hit[1] == orig_size:
+                return hit[2]
+
+        def _fetch_prproj() -> bytes:
+            with self.lock:
+                hit2 = self.prproj_read_cache.get(host_path)
+                if hit2 and hit2[0] == mtime and hit2[1] == orig_size:
+                    return hit2[2]
+            host_url, token = self.get_conn_fn()
+            q = urllib.parse.urlencode({"path": host_path})
+            _, _, raw = self.http_pool.request(host_url, f"/api/fs/stream?{q}", token=token, timeout=25.0)
+            mp = self.get_mount_point_fn()
+            translated = translate_prproj_bytes_on_read(raw, mp, target_premiere_major=self.local_premiere_major)
+            with self.lock:
+                if len(self.prproj_read_cache) > 64:
+                    self.prproj_read_cache.clear()
+                self.prproj_read_cache[host_path] = (mtime, orig_size, translated)
+            return translated
+
+        return self.sf.do(f"prproj:{host_path}:{mtime}:{orig_size}", _fetch_prproj)
+
+    def _get_roots_info(self) -> Dict[str, Any]:
+        now = time.time()
+        with self.lock:
+            if self._roots_cache and (now - self._roots_cache[0]) < 60.0:
+                return self._roots_cache[1]
+        data = self.sf.do("roots_info", lambda: self._host_json("/api/fs/roots", timeout=10.0))
+        with self.lock:
+            self._roots_cache = (now, data)
+        return data
+
+    def get_node_by_fh(self, fh: bytes) -> Optional[VirtualNode]:
+        with self.lock:
+            node = self.fh_to_node.get(fh)
+            if node is None:
+                return None
+            if node.is_ephemeral and fh in self.ephemeral_bytes:
+                sz = len(self.ephemeral_bytes[fh])
+                node.orig_size = sz
+                node.virtual_size = sz
+                return node
+            if fh in self.write_buffers:
+                stg_path, _ = self.write_buffers[fh]
+                if stg_path.is_file():
+                    sz = stg_path.stat().st_size
+                    node.orig_size = sz
+                    node.virtual_size = sz
+            return node
+
+    def list_dir(self, dir_node: VirtualNode, force_refresh: bool = False) -> List[VirtualNode]:
+        if not dir_node.is_dir:
+            return []
+        now = time.time()
+        vp = dir_node.vpath
+        with self.lock:
+            if not force_refresh:
+                cached = self.dir_cache.get(vp)
+                if cached and (now - cached[0]) < DIR_CACHE_TTL_SEC:
+                    return cached[1]
+
+        def _fetch_dir() -> List[VirtualNode]:
+            with self.lock:
+                if not force_refresh:
+                    cached2 = self.dir_cache.get(vp)
+                    if cached2 and (time.time() - cached2[0]) < DIR_CACHE_TTL_SEC:
+                        return cached2[1]
+
+            children: List[VirtualNode] = []
+            ts_int = int(time.time())
+            host_url, _ = self.get_conn_fn()
+
+            if vp == "/":
+                children = [
+                    self._register_node("/Volumes", "", True, 4096, 4096, ts_int, size_resolved=True),
+                    self._register_node("/Users", "", True, 4096, 4096, ts_int, size_resolved=True),
+                ]
+            elif vp == "/Users":
+                roots = self._get_roots_info()
+                h_user = roots.get("host_user") or "admin"
+                h_home = roots.get("host_home") or f"/Users/{h_user}"
+                children = [self._register_node(f"/Users/{h_user}", h_home, True, 4096, 4096, ts_int, size_resolved=True)]
+            elif vp == "/Volumes":
+                roots = self._get_roots_info()
+                for r in roots.get("roots", []):
+                    rpath = r.get("path", "")
+                    if rpath.startswith("/Volumes/"):
+                        vname = Path(rpath).name
+                        children.append(
+                            self._register_node(f"/Volumes/{vname}", rpath, True, 4096, 4096, ts_int, size_resolved=True)
+                        )
+            else:
+                target_hp = dir_node.host_path or vp
+                q = urllib.parse.urlencode({"path": target_hp})
+                listing = self._host_json(f"/api/fs/list?{q}", timeout=18.0)
+                for ent in listing.get("entries", []):
+                    ename = ent.get("name", "")
+                    if not ename or ename in {".", ".."}:
+                        continue
+                    is_d = ent.get("kind") == "dir"
+                    child_vp = f"{vp.rstrip('/')}/{ename}"
+                    child_hp = ent.get("path") or f"{target_hp.rstrip('/')}/{ename}"
+                    orig_sz = int(ent.get("size") or 0)
+                    mt = int(ent.get("mtime") or ts_int)
+
+                    is_cand = self._is_fluid_video_candidate(ename, is_d, orig_sz)
+                    disp_sz = orig_sz
+                    resolved = True
+
+                    if ename.lower().endswith(".prproj"):
+                        with self.lock:
+                            phit = self.prproj_read_cache.get(child_hp)
+                        if phit and phit[0] == mt and phit[1] == orig_sz:
+                            disp_sz = len(phit[2])
+                            resolved = True
+                        else:
+                            resolved = False
+                    elif is_cand:
+                        cached_plan = self.fluid_cache.peek_cached_video_plan(host_url, child_hp, orig_sz, mt)
+                        if cached_plan is not None:
+                            disp_sz = int(cached_plan.get("virtual_size") or orig_sz)
+                            is_cand = cached_plan.get("mode") == "fluid_jit"
+                            resolved = True
+                        else:
+                            resolved = False
+
+                    children.append(
+                        self._register_node(
+                            child_vp,
+                            child_hp,
+                            is_d,
+                            orig_sz,
+                            disp_sz,
+                            mt,
+                            is_fluid=is_cand,
+                            size_resolved=resolved,
+                        )
+                    )
+
+            with self.lock:
+                self.dir_cache[vp] = (time.time(), children)
+            return children
+
+        return self.sf.do(f"dir:{vp}", _fetch_dir)
+
+    def _is_volume_root(self, vpath: str) -> bool:
+        parts = [p for p in vpath.split("/") if p]
+        return len(parts) == 2 and parts[0] == "Volumes"
+
+    def lookup(self, dir_node: VirtualNode, name: str) -> Optional[VirtualNode]:
+        if name == ".":
+            return dir_node
+        if name == "..":
+            if dir_node.vpath == "/":
+                return self.root_node
+            parent_vp = str(Path(dir_node.vpath).parent)
+            with self.lock:
+                ph = self.vpath_to_node.get(parent_vp)
+                if ph:
+                    return ph
+            return self.root_node
+
+        # 1) macOS Spotlight 및 TimeMachine 백그라운드 크롤링 즉시 차단 가상 파일
+        if name in SYNTHETIC_INDEX_BLOCKERS and (dir_node.vpath == "/" or self._is_volume_root(dir_node.vpath)):
+            svp = f"{dir_node.vpath.rstrip('/')}/{name}" if dir_node.vpath != "/" else f"/{name}"
+            return self._register_node(svp, "", False, 0, 0, dir_node.mtime, size_resolved=True, is_synthetic_ro=True)
+
+        # 2) macOS AppleDouble (._*) 메타파일은 로컬 메모리에서만 즉시 응답 (0ms, 호스트 NAS 오염 및 불필요한 WAN 요청 0건)
+        if name.startswith("._"):
+            with self.lock:
+                return self.ephemeral_apple_double.get((dir_node.vpath, name))
+
+        # 3) 불필요한 macOS 시스템 정크 탐색 즉시 차단
+        if name in MACOS_JUNK_NAMES or name.startswith(MACOS_JUNK_PREFIXES):
+            return None
+
+        # 4) 디렉토리 목록에서 매칭 (이미 전체 엔트리를 가져왔으므로 미매칭 시 불필요한 원격 /api/fs/stat 재요청을 하지 않음!)
+        target_nfc = unicodedata.normalize("NFC", name)
+        children = self.list_dir(dir_node)
+        matched: Optional[VirtualNode] = None
+        for ch in children:
+            cname = ch.vpath.rsplit("/", 1)[-1]
+            if cname == name or unicodedata.normalize("NFC", cname) == target_nfc:
+                matched = ch
+                break
+
+        # 숨김 점(.)으로 시작하는 실제 폴더/파일(list_dir에서 기본 숨김 처리된 항목)만 예외적으로 1회 stat 조회 후 캐싱
+        if matched is None and name.startswith(".") and dir_node.vpath not in {"/", "/Volumes", "/Users"}:
+            cand_vp = f"{dir_node.vpath.rstrip('/')}/{name}"
+            now_ts = time.time()
+            with self.lock:
+                matched = self.vpath_to_node.get(cand_vp)
+                neg_ts = self.neg_dot_cache.get(cand_vp, 0.0)
+            if matched is None and (now_ts - neg_ts) > 30.0:
+                base_hp = dir_node.host_path or dir_node.vpath
+                cand_hp = f"{base_hp.rstrip('/')}/{name}"
+                try:
+                    q = urllib.parse.urlencode({"path": cand_hp})
+                    st = self._host_json(f"/api/fs/stat?{q}", timeout=8.0)
+                    if st.get("ok") and st.get("exists"):
+                        actual_hp = st.get("path") or cand_hp
+                        actual_name = actual_hp.rsplit("/", 1)[-1]
+                        is_d = bool(st.get("is_dir"))
+                        orig_sz = int(st.get("size") or 0)
+                        mt = int(st.get("mtime") or now_ts)
+                        matched = self._register_node(
+                            f"{dir_node.vpath.rstrip('/')}/{actual_name}",
+                            actual_hp,
+                            is_d,
+                            orig_sz,
+                            orig_sz,
+                            mt,
+                            is_fluid=self._is_fluid_video_candidate(actual_name, is_d, orig_sz),
+                            size_resolved=not (
+                                self._is_fluid_video_candidate(actual_name, is_d, orig_sz)
+                                or actual_name.lower().endswith(".prproj")
+                            ),
+                        )
+                    else:
+                        with self.lock:
+                            self.neg_dot_cache[cand_vp] = now_ts
+                except Exception:
+                    with self.lock:
+                        self.neg_dot_cache[cand_vp] = now_ts
+
+        if matched is not None and not matched.is_dir and not matched.size_resolved:
+            self._ensure_node_size_resolved(matched)
+        return matched
+
+    # ---------- 파일 읽기 / 쓰기 / 생성 / 삭제 / 이름변경 ----------
+
+    def read_node(self, node: VirtualNode, offset: int, count: int) -> bytes:
+        if node.is_dir or count <= 0 or node.is_synthetic_ro:
+            return b""
+
+        if node.is_ephemeral:
+            with self.lock:
+                buf = self.ephemeral_bytes.get(node.fh)
+                if not buf or offset >= len(buf):
+                    return b""
+                return bytes(buf[offset : offset + count])
+
+        with self.lock:
+            wbuf = self.write_buffers.get(node.fh)
+        if wbuf and wbuf[0].is_file():
+            with wbuf[0].open("rb") as sf:
+                sf.seek(offset)
+                return sf.read(count)
+
+        cname = node.vpath.rsplit("/", 1)[-1]
+        if cname.lower().endswith(".prproj"):
+            data = self._load_translated_prproj(node.host_path, node.orig_size, node.mtime)
+            with self.lock:
+                node.virtual_size = len(data)
+                node.size_resolved = True
+            if offset >= len(data):
+                return b""
+            return data[offset : offset + count]
+
+        host_url, token = self.get_conn_fn()
+        if self._is_fluid_video_candidate(cname, False, node.orig_size):
+            if not node.size_resolved:
+                self._ensure_node_size_resolved(node)
+            return self.fluid_cache.read_virtual_video(
+                host_url=host_url,
+                token=token,
+                host_path=node.host_path,
+                orig_size=node.orig_size,
+                mtime=node.mtime,
+                offset=offset,
+                count=count,
+            )
+
+        return self.fluid_cache.read_raw_range(
+            host_url=host_url,
+            token=token,
+            host_path=node.host_path,
+            orig_size=node.orig_size,
+            mtime=node.mtime,
+            offset=offset,
+            count=count,
+        )
+
+    def _ensure_staging_file(self, node: VirtualNode, truncate_zero: bool = False) -> Path:
+        with self.lock:
+            existing = self.write_buffers.get(node.fh)
+            if existing and existing[0].is_file():
+                if truncate_zero:
+                    existing[0].write_bytes(b"")
+                    self.write_buffers[node.fh] = (existing[0], True)
+                    node.orig_size = 0
+                    node.virtual_size = 0
+                return existing[0]
+
+        stg = self.fluid_cache.staging_dir / f"stg_{node.fileid}.bin"
+        if truncate_zero or node.orig_size == 0:
+            stg.write_bytes(b"")
+        else:
+            try:
+                cur_bytes = self.read_node(node, 0, min(node.virtual_size, 64 * 1024 * 1024))
+                stg.write_bytes(cur_bytes)
+            except Exception:
+                stg.write_bytes(b"")
+
+        with self.lock:
+            self.write_buffers[node.fh] = (stg, True)
+        return stg
+
+    def _upsert_dir_cache_child(self, dir_vpath: str, child: VirtualNode) -> None:
+        with self.lock:
+            cached = self.dir_cache.get(dir_vpath)
+            if not cached:
+                return
+            ts, items = cached
+            cname = child.vpath.rsplit("/", 1)[-1]
+            filtered = [x for x in items if x.vpath.rsplit("/", 1)[-1] != cname]
+            filtered.append(child)
+            self.dir_cache[dir_vpath] = (ts, filtered)
+
+    def _remove_dir_cache_child(self, dir_vpath: str, name: str) -> None:
+        with self.lock:
+            cached = self.dir_cache.get(dir_vpath)
+            if not cached:
+                return
+            ts, items = cached
+            target_nfc = unicodedata.normalize("NFC", name)
+            filtered = [
+                x
+                for x in items
+                if x.vpath.rsplit("/", 1)[-1] != name
+                and unicodedata.normalize("NFC", x.vpath.rsplit("/", 1)[-1]) != target_nfc
+            ]
+            self.dir_cache[dir_vpath] = (ts, filtered)
+
+    def create_file(self, dir_node: VirtualNode, name: str) -> VirtualNode:
+        if dir_node.vpath in {"/", "/Volumes", "/Users"}:
+            raise PermissionError("루트 가상 폴더에는 파일을 직접 생성할 수 없습니다.")
+
+        now = int(time.time())
+        child_vp = f"{dir_node.vpath.rstrip('/')}/{name}"
+
+        # AppleDouble (._*) 사이드카는 호스트로 전송하지 않고 로컬 메모리에서만 초고속 처리
+        if name.startswith("._"):
+            node = self._register_node(child_vp, "", False, 0, 0, now, size_resolved=True, is_ephemeral=True)
+            with self.lock:
+                self.ephemeral_apple_double[(dir_node.vpath, name)] = node
+                self.ephemeral_bytes[node.fh] = bytearray()
+            return node
+
+        base_hp = dir_node.host_path or dir_node.vpath
+        child_hp = f"{base_hp.rstrip('/')}/{name}"
+        self._host_json(
+            "/api/fs/touch",
+            method="POST",
+            body=json.dumps({"path": child_hp, "truncate": True}).encode("utf-8"),
+        )
+        node = self._register_node(child_vp, child_hp, False, 0, 0, now, is_fluid=False, size_resolved=True)
+        self._ensure_staging_file(node, truncate_zero=True)
+        with self.lock:
+            self.prproj_read_cache.pop(child_hp, None)
+        self._upsert_dir_cache_child(dir_node.vpath, node)
+        return node
+
+    def write_file_chunk(self, node: VirtualNode, offset: int, data: bytes, sync_immediately: bool = False) -> int:
+        if node.is_dir or node.is_synthetic_ro:
+            raise PermissionError("읽기 전용 항목입니다.")
+
+        if node.is_ephemeral:
+            with self.lock:
+                buf = self.ephemeral_bytes.setdefault(node.fh, bytearray())
+                end = offset + len(data)
+                if end > len(buf):
+                    buf.extend(b"\x00" * (end - len(buf)))
+                buf[offset:end] = data
+                node.orig_size = len(buf)
+                node.virtual_size = len(buf)
+                node.mtime = int(time.time())
+            return len(data)
+
+        if self._is_fluid_video_candidate(node.vpath.rsplit("/", 1)[-1], False, node.orig_size) and node.fh not in self.write_buffers:
+            raise PermissionError("스트리밍 원본 영상은 읽기 전용으로 보호됩니다.")
+
+        stg = self._ensure_staging_file(node, truncate_zero=False)
+        with self.lock:
+            with stg.open("r+b" if stg.is_file() else "wb") as f:
+                f.seek(offset)
+                f.write(data)
+            sz = stg.stat().st_size
+            node.orig_size = sz
+            node.virtual_size = sz
+            node.size_resolved = True
+            node.mtime = int(time.time())
+            self.write_buffers[node.fh] = (stg, True)
+
+        if sync_immediately:
+            self.commit_node(node)
+        return len(data)
+
+    def truncate_node(self, node: VirtualNode, new_size: int) -> None:
+        if node.is_dir or node.is_synthetic_ro:
+            return
+        if node.is_ephemeral:
+            with self.lock:
+                buf = self.ephemeral_bytes.setdefault(node.fh, bytearray())
+                if new_size < len(buf):
+                    del buf[new_size:]
+                elif new_size > len(buf):
+                    buf.extend(b"\x00" * (new_size - len(buf)))
+                node.orig_size = len(buf)
+                node.virtual_size = len(buf)
+            return
+
+        stg = self._ensure_staging_file(node, truncate_zero=(new_size == 0))
+        if new_size > 0:
+            with self.lock:
+                with stg.open("r+b") as f:
+                    f.truncate(new_size)
+                node.orig_size = new_size
+                node.virtual_size = new_size
+                node.size_resolved = True
+        self.commit_node(node)
+
+    def commit_node(self, node: VirtualNode) -> None:
+        if node.is_ephemeral or node.is_synthetic_ro:
+            return
+        with self.lock:
+            wbuf = self.write_buffers.get(node.fh)
+            if not wbuf or not wbuf[1] or not wbuf[0].is_file():
+                return
+            stg_path = wbuf[0]
+            raw = stg_path.read_bytes()
+
+        should_restore = node.host_path.lower().endswith(".prproj")
+        if not should_restore and len(raw) > 32:
+            if raw[:2] == b"\x1f\x8b" or b"<PremiereData" in raw[:512]:
+                should_restore = True
+
+        upload_bytes = restore_prproj_bytes_on_write(raw, self.get_mount_point_fn()) if should_restore else raw
+
+        total_len = len(upload_bytes)
+        if total_len == 0:
+            self._host_json(
+                "/api/fs/touch",
+                method="POST",
+                body=json.dumps({"path": node.host_path, "truncate": True}).encode("utf-8"),
+            )
+        else:
+            sent = 0
+            idx = 0
+            while sent < total_len:
+                chunk = upload_bytes[sent : sent + UPLOAD_CHUNK_SIZE]
+                q = urllib.parse.urlencode(
+                    {
+                        "path": node.host_path,
+                        "offset": str(sent),
+                        "truncate": "1" if idx == 0 else "0",
+                    }
+                )
+                self._host_json(
+                    f"/api/fs/write-bytes?{q}",
+                    method="POST",
+                    body=chunk,
+                    extra_headers={"Content-Type": "application/octet-stream"},
+                    timeout=60.0,
+                )
+                sent += len(chunk)
+                idx += 1
+
+        with self.lock:
+            self.write_buffers[node.fh] = (stg_path, False)
+            self.prproj_read_cache.pop(node.host_path, None)
+
+    def mkdir(self, dir_node: VirtualNode, name: str) -> VirtualNode:
+        base_hp = dir_node.host_path or dir_node.vpath
+        res = self._host_json(
+            "/api/fs/mkdir",
+            method="POST",
+            body=json.dumps({"parent_path": base_hp, "folder_name": name}).encode("utf-8"),
+        )
+        created_hp = res.get("created_path") or f"{base_hp.rstrip('/')}/{name}"
+        child_vp = f"{dir_node.vpath.rstrip('/')}/{name}"
+        node = self._register_node(child_vp, created_hp, True, 4096, 4096, int(time.time()), size_resolved=True)
+        self._upsert_dir_cache_child(dir_node.vpath, node)
+        return node
+
+    def remove(self, dir_node: VirtualNode, name: str) -> None:
+        if name.startswith("._"):
+            with self.lock:
+                eph = self.ephemeral_apple_double.pop((dir_node.vpath, name), None)
+                if eph:
+                    self.ephemeral_bytes.pop(eph.fh, None)
+                    self.fh_to_node.pop(eph.fh, None)
+                    self.vpath_to_node.pop(eph.vpath, None)
+            return
+
+        target = self.lookup(dir_node, name)
+        if target and target.fh in self.write_buffers:
+            with self.lock:
+                stg, _ = self.write_buffers.pop(target.fh)
+                stg.unlink(missing_ok=True)
+        base_hp = dir_node.host_path or dir_node.vpath
+        target_hp = target.host_path if target else f"{base_hp.rstrip('/')}/{name}"
+        self._host_json(
+            "/api/fs/remove",
+            method="POST",
+            body=json.dumps({"path": target_hp}).encode("utf-8"),
+        )
+        self._remove_dir_cache_child(dir_node.vpath, name)
+        with self.lock:
+            self.prproj_read_cache.pop(target_hp, None)
+            if target:
+                self.vpath_to_node.pop(target.vpath, None)
+                self.fh_to_node.pop(target.fh, None)
+
+    def rename(self, from_dir: VirtualNode, from_name: str, to_dir: VirtualNode, to_name: str) -> None:
+        if from_name.startswith("._") or to_name.startswith("._"):
+            with self.lock:
+                eph = self.ephemeral_apple_double.pop((from_dir.vpath, from_name), None)
+                if eph and to_name.startswith("._"):
+                    self.ephemeral_apple_double[(to_dir.vpath, to_name)] = eph
+                elif eph:
+                    self.ephemeral_bytes.pop(eph.fh, None)
+            return
+
+        src_node = self.lookup(from_dir, from_name)
+        if src_node:
+            self.commit_node(src_node)
+            with self.lock:
+                wbuf = self.write_buffers.pop(src_node.fh, None)
+                if wbuf:
+                    wbuf[0].unlink(missing_ok=True)
+
+        from_base = from_dir.host_path or from_dir.vpath
+        to_base = to_dir.host_path or to_dir.vpath
+        src_hp = src_node.host_path if src_node else f"{from_base.rstrip('/')}/{from_name}"
+        dst_hp = f"{to_base.rstrip('/')}/{to_name}"
+
+        self._host_json(
+            "/api/fs/rename",
+            method="POST",
+            body=json.dumps({"src_path": src_hp, "dst_path": dst_hp}).encode("utf-8"),
+        )
+        self._remove_dir_cache_child(from_dir.vpath, from_name)
+        with self.lock:
+            self.dir_cache.pop(to_dir.vpath, None)
+            self.prproj_read_cache.pop(src_hp, None)
+            self.prproj_read_cache.pop(dst_hp, None)
+            if src_node:
+                self.vpath_to_node.pop(src_node.vpath, None)
+                self.fh_to_node.pop(src_node.fh, None)
+
+
+# ==================== 로컬 루프백 NFSv3 + MOUNTv3 TCP 서버 (이중 우선순위 풀 & RPC XID 캐시) ====================
+
+
+class LocalLoopbackNFSServer:
+    def __init__(self, vfs: HostBidirectionalFS):
+        self.vfs = vfs
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(64)
+        self.port: int = self.sock.getsockname()[1]
+        self._stop_event = threading.Event()
+
+        # 메타데이터 요청(파인더 탐색, GETATTR, LOOKUP)과 대용량 데이터 읽기(READ/WRITE)를 완전히 분리하여 탐색 멈춤 0% 보장
+        self._meta_pool = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="nfs_meta")
+        self._io_pool = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="nfs_io")
+
+        # 변경 RPC(CREATE/MKDIR/REMOVE/RENAME/SETATTR) 중복 재전송 보호 캐시
+        self._xid_lock = threading.Lock()
+        self._xid_cache: "collections.OrderedDict[int, bytes]" = collections.OrderedDict()
+
+        threading.Thread(target=self._accept_loop, daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+        self._meta_pool.shutdown(wait=False)
+        self._io_pool.shutdown(wait=False)
+
+    def _accept_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                conn, _ = self.sock.accept()
+                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                threading.Thread(target=self._client_loop, args=(conn,), daemon=True).start()
+            except OSError:
+                break
+
+    def _recv_exact(self, conn: socket.socket, n: int) -> Optional[bytes]:
+        buf = bytearray()
+        while len(buf) < n:
+            try:
+                chunk = conn.recv(n - len(buf))
+            except OSError:
+                return None
+            if not chunk:
+                return None
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _read_rpc_record(self, conn: socket.socket) -> Optional[bytes]:
+        parts: List[bytes] = []
+        while True:
+            hdr = self._recv_exact(conn, 4)
+            if not hdr:
+                return None
+            val = struct.unpack(">I", hdr)[0]
+            last_frag = bool(val & 0x80000000)
+            frag_len = val & 0x7FFFFFFF
+            if frag_len > 32 * 1024 * 1024:
+                return None
+            frag = self._recv_exact(conn, frag_len)
+            if frag is None:
+                return None
+            parts.append(frag)
+            if last_frag:
+                return b"".join(parts)
+
+    def _peek_proc(self, rec: bytes) -> Tuple[int, int]:
+        if len(rec) < 24:
+            return 0, 0
+        prog, _vers, proc = struct.unpack(">III", rec[12:24])
+        return prog, proc
+
+    def _client_loop(self, conn: socket.socket) -> None:
+        write_lock = threading.Lock()
+        try:
+            while not self._stop_event.is_set():
+                rec = self._read_rpc_record(conn)
+                if rec is None:
+                    break
+                prog, proc = self._peek_proc(rec)
+                if prog == NFS_PROG and proc in (NFSPROC3_READ, NFSPROC3_WRITE, NFSPROC3_COMMIT):
+                    self._io_pool.submit(self._dispatch_and_send, conn, write_lock, rec)
+                else:
+                    self._meta_pool.submit(self._dispatch_and_send, conn, write_lock, rec)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _dispatch_and_send(self, conn: socket.socket, write_lock: threading.Lock, rec: bytes) -> None:
+        try:
+            reply = self._handle_rpc_call(rec)
+            if not reply:
+                return
+            framed = struct.pack(">I", 0x80000000 | len(reply)) + reply
+            with write_lock:
+                conn.sendall(framed)
+        except OSError:
+            pass
+        except Exception:
+            pass
+
+    def _pack_fattr3(self, w: XDRWriter, node: VirtualNode) -> None:
+        w.pack_uint(NF3DIR if node.is_dir else NF3REG)
+        is_readonly_root = node.vpath in {"/", "/Volumes", "/Users"}
+        if node.is_dir:
+            mode = 0o555 if is_readonly_root else 0o775
+        else:
+            ro_file = node.is_synthetic_ro or (node.is_fluid_candidate and node.fh not in self.vfs.write_buffers)
+            mode = 0o444 if ro_file else 0o664
+        w.pack_uint(mode)
+        w.pack_uint(2 if node.is_dir else 1)
+        w.pack_uint(self.vfs.uid)
+        w.pack_uint(self.vfs.gid)
+        w.pack_uint64(node.virtual_size)
+        w.pack_uint64(node.virtual_size)
+        w.pack_uint(0)
+        w.pack_uint(0)
+        w.pack_uint64(self.vfs.fsid)
+        w.pack_uint64(node.fileid)
+        for _ in range(3):
+            w.pack_uint(node.mtime)
+            w.pack_uint(0)
+
+    def _pack_post_op_attr(self, w: XDRWriter, node: Optional[VirtualNode]) -> None:
+        if node is None:
+            w.pack_bool(False)
+        else:
+            w.pack_bool(True)
+            self._pack_fattr3(w, node)
+
+    def _pack_wcc_data(self, w: XDRWriter, dir_node: Optional[VirtualNode]) -> None:
+        w.pack_bool(False)
+        self._pack_post_op_attr(w, dir_node)
+
+    def _handle_rpc_call(self, rec: bytes) -> bytes:
+        r = XDRReader(rec)
+        xid = r.unpack_uint()
+        msg_type = r.unpack_uint()
+        if msg_type != RPC_CALL:
+            return b""
+        _rpcvers = r.unpack_uint()
+        prog = r.unpack_uint()
+        _vers = r.unpack_uint()
+        proc = r.unpack_uint()
+        _cred_flavor = r.unpack_uint()
+        _cred_body = r.unpack_opaque()
+        _verf_flavor = r.unpack_uint()
+        _verf_body = r.unpack_opaque()
+
+        is_mutating = prog == NFS_PROG and proc in {
+            NFSPROC3_SETATTR,
+            NFSPROC3_CREATE,
+            NFSPROC3_MKDIR,
+            NFSPROC3_REMOVE,
+            NFSPROC3_RENAME,
+        }
+        if is_mutating:
+            with self._xid_lock:
+                dup = self._xid_cache.get(xid)
+                if dup is not None:
+                    return dup
+
+        w = XDRWriter()
+        w.pack_uint(xid)
+        w.pack_uint(RPC_REPLY)
+        w.pack_uint(MSG_ACCEPTED)
+        w.pack_uint(0)
+        w.pack_opaque(b"")
+
+        if prog == MOUNT_PROG:
+            w.pack_uint(SUCCESS)
+            self._handle_mount(proc, r, w)
+            return w.getvalue()
+
+        if prog == NFS_PROG:
+            if proc not in {
+                NFSPROC3_NULL,
+                NFSPROC3_GETATTR,
+                NFSPROC3_SETATTR,
+                NFSPROC3_LOOKUP,
+                NFSPROC3_ACCESS,
+                NFSPROC3_READ,
+                NFSPROC3_WRITE,
+                NFSPROC3_CREATE,
+                NFSPROC3_MKDIR,
+                NFSPROC3_REMOVE,
+                NFSPROC3_RENAME,
+                NFSPROC3_READDIR,
+                NFSPROC3_READDIRPLUS,
+                NFSPROC3_FSSTAT,
+                NFSPROC3_FSINFO,
+                NFSPROC3_PATHCONF,
+                NFSPROC3_COMMIT,
+            }:
+                w.pack_uint(PROC_UNAVAIL)
+                return w.getvalue()
+            w.pack_uint(SUCCESS)
+            self._handle_nfs3(proc, r, w)
+            out = w.getvalue()
+            if is_mutating:
+                with self._xid_lock:
+                    self._xid_cache[xid] = out
+                    while len(self._xid_cache) > 512:
+                        self._xid_cache.popitem(last=False)
+            return out
+
+        w.pack_uint(PROG_UNAVAIL)
+        return w.getvalue()
+
+    def _handle_mount(self, proc: int, r: XDRReader, w: XDRWriter) -> None:
+        if proc == MNTPROC_NULL:
+            return
+        if proc == MNTPROC_MNT:
+            _dirpath = r.unpack_string()
+            w.pack_uint(0)
+            w.pack_opaque(self.vfs.root_node.fh)
+            w.pack_uint(1)
+            w.pack_uint(1)
+            return
+        if proc == MNTPROC_UMNT:
+            _ = r.unpack_string()
+            return
+
+    def _handle_nfs3(self, proc: int, r: XDRReader, w: XDRWriter) -> None:
+        if proc == NFSPROC3_NULL:
+            return
+
+        if proc == NFSPROC3_GETATTR:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                return
+            if not node.is_dir and not node.size_resolved:
+                self.vfs._ensure_node_size_resolved(node)
+            w.pack_uint(NFS3_OK)
+            self._pack_fattr3(w, node)
+            return
+
+        if proc == NFSPROC3_SETATTR:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            new_size = r.skip_sattr3()
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                if new_size is not None and not node.is_dir:
+                    self.vfs.truncate_node(node, new_size)
+                w.pack_uint(NFS3_OK)
+                self._pack_wcc_data(w, node)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, node)
+            return
+
+        if proc == NFSPROC3_ACCESS:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            requested = r.unpack_uint()
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_post_op_attr(w, None)
+                return
+            is_ro = (
+                node.vpath in {"/", "/Volumes", "/Users"}
+                or node.is_synthetic_ro
+                or (not node.is_dir and node.is_fluid_candidate and node.fh not in self.vfs.write_buffers)
+            )
+            allowed_mask = 0x23 if is_ro else 0x3F
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, node)
+            w.pack_uint(requested & allowed_mask)
+            return
+
+        if proc == NFSPROC3_LOOKUP:
+            dir_node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            name = r.unpack_string()
+            if not dir_node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_post_op_attr(w, None)
+                return
+            if not dir_node.is_dir:
+                w.pack_uint(NFS3ERR_NOTDIR)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            try:
+                child = self.vfs.lookup(dir_node, name)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            except FileNotFoundError:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            if not child:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            w.pack_uint(NFS3_OK)
+            w.pack_opaque(child.fh)
+            self._pack_post_op_attr(w, child)
+            self._pack_post_op_attr(w, dir_node)
+            return
+
+        if proc == NFSPROC3_READ:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            offset = r.unpack_uint64()
+            count = min(r.unpack_uint(), 1048576)
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_post_op_attr(w, None)
+                return
+            if node.is_dir:
+                w.pack_uint(NFS3ERR_ISDIR)
+                self._pack_post_op_attr(w, node)
+                return
+            try:
+                data = self.vfs.read_node(node, offset, count)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_post_op_attr(w, node)
+                return
+            except FileNotFoundError:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_post_op_attr(w, node)
+                return
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_post_op_attr(w, node)
+                return
+            eof = (offset + len(data)) >= node.virtual_size
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, node)
+            w.pack_uint(len(data))
+            w.pack_bool(eof)
+            w.pack_opaque(data)
+            return
+
+        if proc == NFSPROC3_WRITE:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            offset = r.unpack_uint64()
+            _count = r.unpack_uint()
+            stable = r.unpack_uint()
+            data = r.unpack_opaque()
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                written = self.vfs.write_file_chunk(node, offset, data, sync_immediately=(stable != 0))
+                w.pack_uint(NFS3_OK)
+                self._pack_wcc_data(w, node)
+                w.pack_uint(written)
+                w.pack_uint(2 if stable != 0 else 0)
+                w.pack_fixed(b"HSFLUID3")
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, node)
+            return
+
+        if proc == NFSPROC3_COMMIT:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            _offset = r.unpack_uint64()
+            _count = r.unpack_uint()
+            if not node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                self.vfs.commit_node(node)
+                w.pack_uint(NFS3_OK)
+                self._pack_wcc_data(w, node)
+                w.pack_fixed(b"HSFLUID3")
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, node)
+            return
+
+        if proc == NFSPROC3_CREATE:
+            dir_node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            name = r.unpack_string()
+            create_mode = r.unpack_uint()
+            if create_mode in (0, 1):
+                r.skip_sattr3()
+            else:
+                r.pos += 8
+            if not dir_node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                created = self.vfs.create_file(dir_node, name)
+                w.pack_uint(NFS3_OK)
+                w.pack_bool(True)
+                w.pack_opaque(created.fh)
+                self._pack_post_op_attr(w, created)
+                self._pack_wcc_data(w, dir_node)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, dir_node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, dir_node)
+            return
+
+        if proc == NFSPROC3_MKDIR:
+            dir_node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            name = r.unpack_string()
+            r.skip_sattr3()
+            if not dir_node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                created = self.vfs.mkdir(dir_node, name)
+                w.pack_uint(NFS3_OK)
+                w.pack_bool(True)
+                w.pack_opaque(created.fh)
+                self._pack_post_op_attr(w, created)
+                self._pack_wcc_data(w, dir_node)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, dir_node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, dir_node)
+            return
+
+        if proc == NFSPROC3_REMOVE:
+            dir_node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            name = r.unpack_string()
+            if not dir_node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, None)
+                return
+            try:
+                self.vfs.remove(dir_node, name)
+                w.pack_uint(NFS3_OK)
+                self._pack_wcc_data(w, dir_node)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, dir_node)
+            except FileNotFoundError:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_wcc_data(w, dir_node)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, dir_node)
+            return
+
+        if proc == NFSPROC3_RENAME:
+            from_dir = self.vfs.get_node_by_fh(r.unpack_opaque())
+            from_name = r.unpack_string()
+            to_dir = self.vfs.get_node_by_fh(r.unpack_opaque())
+            to_name = r.unpack_string()
+            if not from_dir or not to_dir:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_wcc_data(w, from_dir)
+                self._pack_wcc_data(w, to_dir)
+                return
+            try:
+                self.vfs.rename(from_dir, from_name, to_dir, to_name)
+                w.pack_uint(NFS3_OK)
+                self._pack_wcc_data(w, from_dir)
+                self._pack_wcc_data(w, to_dir)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_wcc_data(w, from_dir)
+                self._pack_wcc_data(w, to_dir)
+            except FileNotFoundError:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_wcc_data(w, from_dir)
+                self._pack_wcc_data(w, to_dir)
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_wcc_data(w, from_dir)
+                self._pack_wcc_data(w, to_dir)
+            return
+
+        if proc in (NFSPROC3_READDIR, NFSPROC3_READDIRPLUS):
+            is_plus = proc == NFSPROC3_READDIRPLUS
+            dir_node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            cookie = r.unpack_uint64()
+            r.pos += 8
+            if is_plus:
+                _dircount = r.unpack_uint()
+            maxcount = max(4096, r.unpack_uint())
+
+            if not dir_node:
+                w.pack_uint(NFS3ERR_STALE)
+                self._pack_post_op_attr(w, None)
+                return
+            if not dir_node.is_dir:
+                w.pack_uint(NFS3ERR_NOTDIR)
+                self._pack_post_op_attr(w, dir_node)
+                return
+
+            try:
+                children = self.vfs.list_dir(dir_node)
+            except PermissionError:
+                w.pack_uint(NFS3ERR_ACCES)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            except FileNotFoundError:
+                w.pack_uint(NFS3ERR_NOENT)
+                self._pack_post_op_attr(w, dir_node)
+                return
+            except Exception:
+                w.pack_uint(NFS3ERR_IO)
+                self._pack_post_op_attr(w, dir_node)
+                return
+
+            parent_node = self.vfs.root_node if dir_node.vpath == "/" else (
+                self.vfs.vpath_to_node.get(str(Path(dir_node.vpath).parent)) or self.vfs.root_node
+            )
+            entries: List[Tuple[int, str, VirtualNode]] = [
+                (1, ".", dir_node),
+                (2, "..", parent_node),
+            ]
+            for idx, ch in enumerate(children, start=3):
+                entries.append((idx, ch.vpath.rsplit("/", 1)[-1], ch))
+
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, dir_node)
+            w.pack_fixed(b"\x00" * 8)
+
+            budget = maxcount - 256
+            used = 0
+            eof = True
+            for ck, ename, enode in entries:
+                if ck <= cookie:
+                    continue
+                est = 160 + len(ename.encode("utf-8", errors="surrogateescape"))
+                if used > 0 and (used + est) > budget:
+                    eof = False
+                    break
+                w.pack_bool(True)
+                w.pack_uint64(enode.fileid)
+                w.pack_string(ename)
+                w.pack_uint64(ck)
+                if is_plus:
+                    # RFC 1813 표준: 이미 크기가 확정된 항목만 즉시 fattr3+fh를 포함하고,
+                    # 아직 가상 크기가 미확정인 영상/.prproj는 LOOKUP 시점에 정확한 가상 크기로 최초 1회 등록되게 함!
+                    if enode.size_resolved:
+                        self._pack_post_op_attr(w, enode)
+                        w.pack_bool(True)
+                        w.pack_opaque(enode.fh)
+                    else:
+                        w.pack_bool(False)
+                        w.pack_bool(False)
+                used += est
+
+            w.pack_bool(False)
+            w.pack_bool(eof)
+            return
+
+        if proc == NFSPROC3_FSSTAT:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, node or self.vfs.root_node)
+            total_b = 32 * (1024**4)
+            free_b = 16 * (1024**4)
+            w.pack_uint64(total_b)
+            w.pack_uint64(free_b)
+            w.pack_uint64(free_b)
+            w.pack_uint64(10_000_000)
+            w.pack_uint64(9_000_000)
+            w.pack_uint64(9_000_000)
+            w.pack_uint(0)
+            return
+
+        if proc == NFSPROC3_FSINFO:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, node or self.vfs.root_node)
+            io_sz = 131072
+            w.pack_uint(1048576)
+            w.pack_uint(io_sz)
+            w.pack_uint(4096)
+            w.pack_uint(1048576)
+            w.pack_uint(io_sz)
+            w.pack_uint(4096)
+            w.pack_uint(io_sz)
+            w.pack_uint64(0x7FFFFFFFFFFFFFFF)
+            w.pack_uint(1)
+            w.pack_uint(0)
+            w.pack_uint(0x001B)
+            return
+
+        if proc == NFSPROC3_PATHCONF:
+            node = self.vfs.get_node_by_fh(r.unpack_opaque())
+            w.pack_uint(NFS3_OK)
+            self._pack_post_op_attr(w, node or self.vfs.root_node)
+            w.pack_uint(32767)
+            w.pack_uint(255)
+            w.pack_bool(True)
+            w.pack_bool(False)
+            w.pack_bool(True)
+            w.pack_bool(True)
+            return
+
+
+# ==================== 가상 로컬 드라이브 마운트 매니저 ====================
+
+
+class VirtualDriveManager:
+    def __init__(self, state_dir: Path, mount_base_dir: Optional[Path] = None):
+        self.state_dir = state_dir
+        self.mount_base_dir = mount_base_dir or (Path.home() / "Movies" / "HS_HostDrive")
+        self.lock = threading.RLock()
+
+        self.host_url: str = ""
+        self.token: str = ""
+        self.host_label: str = ""
+        self.mount_point: Optional[Path] = None
+        self.exact_mirrors: List[str] = []
+
+        self.http_pool = HostKeepAlivePool()
+        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v3", self.http_pool)
+        self.vfs = HostBidirectionalFS(
+            get_conn_fn=lambda: (self.host_url, self.token),
+            get_mount_point_fn=lambda: self.mount_point or self.mount_base_dir,
+            fluid_cache=self.fluid_cache,
+            http_pool=self.http_pool,
+        )
+        self.server: Optional[LocalLoopbackNFSServer] = None
+        self.last_error: str = ""
+
+    def set_quality_policy(self, policy: str) -> Dict[str, Any]:
+        if policy in {"auto", "high", "balanced", "turbo"}:
+            self.fluid_cache.quality_policy = policy
+        return self.get_status()
+
+    def _is_os_mounted(self, mp: Optional[Path]) -> bool:
+        if mp is None:
+            return False
+        try:
+            res = subprocess.run(["/sbin/mount"], capture_output=True, text=True, timeout=3)
+            mp_str = str(mp.resolve())
+            mp_raw = str(mp)
+            for line in res.stdout.splitlines():
+                if f" on {mp_str} (" in line or f" on {mp_raw} (" in line:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def _detect_existing_exact_mirrors(self, mp: Optional[Path]) -> List[str]:
+        if mp is None:
+            return []
+        found: List[str] = []
+        vol_dir = mp / "Volumes"
+        if vol_dir.is_dir():
+            try:
+                for ch in vol_dir.iterdir():
+                    sys_vol = Path("/Volumes") / ch.name
+                    if sys_vol.is_symlink():
+                        try:
+                            if sys_vol.resolve() == ch.resolve():
+                                found.append(str(sys_vol))
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        return found
+
+    def get_status(self) -> Dict[str, Any]:
+        with self.lock:
+            mounted = self.server is not None and self._is_os_mounted(self.mount_point)
+            mirrors = self._detect_existing_exact_mirrors(self.mount_point) if mounted else []
+            return {
+                "mounted": mounted,
+                "mount_point": str(self.mount_point) if (mounted and self.mount_point) else "",
+                "host_url": self.host_url if mounted else "",
+                "host_label": self.host_label if mounted else "",
+                "exact_mirrors": mirrors,
+                "nfs_port": self.server.port if (mounted and self.server) else 0,
+                "last_error": self.last_error,
+                "cache": self.fluid_cache.get_metrics(),
+            }
+
+    def mount_host_drive(self, host_url: str, token: str = "") -> Dict[str, Any]:
+        clean_url = host_url.strip().rstrip("/")
+        if not clean_url:
+            raise ValueError("호스트 주소가 비어 있습니다.")
+
+        with self.lock:
+            if self.server is not None and self.mount_point is not None and self._is_os_mounted(self.mount_point):
+                if self.host_url == clean_url:
+                    self.token = token
+                    return self.get_status()
+                self.unmount()
+
+            self.host_url = clean_url
+            self.token = token
+            self.http_pool.close_all()
+            self.vfs.reset_caches()
+
+            host_slug = "HostMac"
+            try:
+                _, _, raw_info = self.http_pool.request(clean_url, "/api/auth/info", token=token, timeout=8.0)
+                info = json.loads(raw_info.decode("utf-8"))
+                raw_name = (info.get("hostname") or "").replace(".local", "").strip()
+                if raw_name:
+                    host_slug = re.sub(r"[^\w가-힣\-]+", "_", raw_name)
+            except Exception:
+                pass
+
+            self.host_label = host_slug
+            mp = self.mount_base_dir / host_slug
+            if self._is_os_mounted(mp):
+                subprocess.run(["/sbin/umount", "-f", str(mp)], capture_output=True)
+            mp.mkdir(parents=True, exist_ok=True)
+            self.mount_point = mp
+
+            nfs_srv = LocalLoopbackNFSServer(self.vfs)
+            # soft 옵션을 제거하고 intr(인터럽트 가능 하드 마운트) + 넉넉한 타임아웃/속성 캐시를 부여하여
+            # 대용량 프로젝트 로딩 시 파인더 창 끊김이나 ETIMEDOUT/EIO 발생을 원천 차단한다.
+            opts_candidates = [
+                (
+                    f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
+                    f"nolocks,locallocks,rsize=131072,wsize=131072,"
+                    f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
+                    f"intr,timeo=600,retrans=5,noatime"
+                ),
+                (
+                    f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
+                    f"nolocks,locallocks,rsize=131072,wsize=131072,"
+                    f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
+                    f"intr,timeo=600,retrans=5"
+                ),
+            ]
+            proc = None
+            for opts in opts_candidates:
+                proc = subprocess.run(
+                    ["/sbin/mount_nfs", "-o", opts, "127.0.0.1:/", str(mp)],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+                if proc.returncode == 0:
+                    break
+
+            if not proc or proc.returncode != 0:
+                nfs_srv.stop()
+                err = ((proc.stderr if proc else "") or (proc.stdout if proc else "") or "mount_nfs 실행 실패").strip()
+                self.last_error = err
+                raise RuntimeError(f"가상 로컬 드라이브 마운트 실패: {err}")
+
+            self.server = nfs_srv
+            self.last_error = ""
+            return self.get_status()
+
+    def enable_exact_path_mirrors(self) -> Dict[str, Any]:
+        st = self.get_status()
+        if not st["mounted"] or not self.mount_point:
+            raise RuntimeError("먼저 호스트 드라이브를 마운트해 주세요.")
+
+        roots = self.vfs._get_roots_info()
+        cmds: List[str] = []
+        for r in roots.get("roots", []):
+            rpath = r.get("path", "")
+            if rpath.startswith("/Volumes/"):
+                vname = Path(rpath).name
+                local_vol = Path("/Volumes") / vname
+                mapped_target = self.mount_point / "Volumes" / vname
+                if local_vol.is_symlink():
+                    try:
+                        if local_vol.resolve() == mapped_target.resolve():
+                            continue
+                    except OSError:
+                        pass
+                if local_vol.exists() and not local_vol.is_symlink():
+                    continue
+                esc_src = str(mapped_target).replace('"', '\\"')
+                esc_dst = str(local_vol).replace('"', '\\"')
+                cmds.append(f'ln -sfn "{esc_src}" "{esc_dst}"')
+
+        if cmds:
+            joined = " && ".join(cmds)
+            apple_script = f'do shell script "{joined.replace(chr(34), chr(92) + chr(34))}" with administrator privileges'
+            res = subprocess.run(["/usr/bin/osascript", "-e", apple_script], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise RuntimeError("동일 경로(/Volumes) 미러 생성이 취소되었거나 권한 승인에 실패했습니다.")
+
+        return self.get_status()
+
+    def unmount(self) -> Dict[str, Any]:
+        with self.lock:
+            if self.mount_point and self._is_os_mounted(self.mount_point):
+                subprocess.run(["/sbin/umount", str(self.mount_point)], capture_output=True)
+                if self._is_os_mounted(self.mount_point):
+                    subprocess.run(["/usr/sbin/diskutil", "unmount", "force", str(self.mount_point)], capture_output=True)
+            if self.server is not None:
+                self.server.stop()
+                self.server = None
+            self.http_pool.close_all()
+            return self.get_status()
+
+    def clear_cache(self) -> Dict[str, Any]:
+        self.fluid_cache.clear()
+        return self.get_status()

@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <title>HS Premiere Bridge</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <!-- 상단 통합 툴바 (44pt, 단일 기준선) -->
+  <div class="toolbar">
+    <div class="segmented">
+      <button id="btnModeRemote" class="seg-btn active" onclick="App.setRole('remote')">리모트 편집</button>
+      <button id="btnModeHost" class="seg-btn" onclick="App.setRole('host')">호스트 본체</button>
+    </div>
+    <div class="status-label">
+      <span id="connDot" class="status-dot"></span>
+      <span id="connText">대기 중</span>
+    </div>
+  </div>
+
+  <!-- 진행 및 상태 알림 스트립 -->
+  <div id="globalProgress" class="progress-strip hidden">
+    <div id="globalProgressText" style="font-size:12px;color:var(--text-secondary);">처리 중...</div>
+    <div class="progress-track"><div id="globalProgressFill" class="progress-bar"></div></div>
+  </div>
+  <div id="cepNoticeBar" class="progress-strip hidden" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+    <span id="cepNoticeText" style="font-size:12px;color:var(--text);">알림</span>
+    <button class="btn secondary auto-w" style="height:24px;padding:0 8px;" onclick="App.hideNotice()">닫기</button>
+  </div>
+
+  <!-- ==================== [1] 리모트 편집 화면 ==================== -->
+  <div id="viewRemote">
+    <div class="nav-tabs">
+      <button id="tabBtnStream" class="tab-btn active" onclick="App.switchTab('stream')">스트리밍 · 드라이브</button>
+      <button id="tabBtnBrowse" class="tab-btn" onclick="App.switchTab('browse')">호스트 파일</button>
+      <button id="tabBtnEnv" class="tab-btn" onclick="App.switchTab('env')">환경 동기화</button>
+    </div>
+
+    <div class="pane">
+      <!-- 탭 1: 양방향 가상 드라이브 · Fluid 하드웨어 스트리밍 · 호스트 로그인 -->
+      <div id="tabStream">
+        <div class="surface-group" style="margin-bottom:12px;">
+          <div class="row" style="justify-content:space-between;gap:8px;">
+            <div style="min-width:0;flex:1;">
+              <div id="macAppSyncTitle" style="font-size:12px;font-weight:600;color:var(--text);">HS Premiere Bridge 맥 앱 실시간 연동</div>
+              <div id="macAppSyncSub" class="row-meta" style="white-space:normal;">맥 앱과 세션이 자동 공유되어 한 번만 로그인하면 함께 연결됩니다.</div>
+            </div>
+            <button class="btn secondary auto-w" style="height:28px;" onclick="App.openMacApp()">맥 앱 열기</button>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <span>양방향 가상 로컬 드라이브</span>
+            <button id="btnOpenMountedFinder" class="btn secondary auto-w hidden" style="height:24px;" onclick="App.openMountedDriveInFinder()">파인더 열기</button>
+          </div>
+          <div class="surface-group">
+            <div class="row" style="justify-content:space-between;gap:8px;margin-bottom:8px;">
+              <div class="row" style="gap:6px;min-width:0;flex:1;">
+                <span id="cepDriveDot" class="status-dot"></span>
+                <span id="cepDriveTitle" style="font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">호스트 가상 드라이브 대기 중</span>
+              </div>
+              <button id="btnCepToggleDrive" class="btn secondary auto-w" style="height:28px;" onclick="App.toggleDriveMount()">드라이브 마운트</button>
+            </div>
+            <div id="cepDrivePathDesc" style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">호스트에 로그인하면 파인더에 로컬 디스크처럼 마운트되며 Cmd+S 저장 시 호스트 원본 경로로 즉시 반영됩니다.</div>
+            <div class="grid-2">
+              <button id="btnCepExactMirrors" class="btn secondary" style="height:28px;" onclick="App.enableExactPathMirrors()">/Volumes 동일 경로 연결</button>
+              <button class="btn secondary" style="height:28px;" onclick="App.saveActiveProjectDirect()">현재 프로젝트 저장 (Cmd+S)</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section">
+          <div class="section-title">
+            <span>Fluid 실시간 하드웨어 스트리밍 엔진</span>
+            <span id="cepLiveTierBadge" class="mono" style="font-size:12px;color:var(--accent);">대기 중</span>
+          </div>
+          <div class="surface-group">
+            <label for="selectFluidPolicy">실시간 스트리밍 화질 정책</label>
+            <select id="selectFluidPolicy" onchange="App.changeFluidPolicy(this.value)">
+              <option value="auto">실시간 부하 감지 하이브리드 자동 전환 (권장)</option>
+              <option value="high">고화질 고정 (4.5 Mbps · 단일 및 2캠 편집)</option>
+              <option value="balanced">균형 화질 고정 (2.2 Mbps · 일반 편집)</option>
+              <option value="turbo">초경량 고속 고정 (1.15 Mbps · 다중 멀티캠)</option>
+            </select>
+            <div class="grid-3" style="margin-top:10px;">
+              <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+                <div class="row-meta">활성 스트림</div>
+                <div id="cepMetricStreams" class="mono" style="font-size:13px;font-weight:600;margin-top:2px;">0개</div>
+              </div>
+              <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+                <div class="row-meta">인코딩 응답</div>
+                <div id="cepMetricEncodeMs" class="mono" style="font-size:13px;font-weight:600;margin-top:2px;">대기 중</div>
+              </div>
+              <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+                <div class="row-meta">로컬 캐시</div>
+                <div id="cepMetricCache" class="mono" style="font-size:13px;font-weight:600;margin-top:2px;">0.0 MB</div>
+              </div>
+            </div>
+            <div class="row" style="justify-content:space-between;margin-top:8px;">
+              <span id="cepActiveProjLabel" class="row-meta" style="overflow:hidden;text-overflow:ellipsis;">열린 프로젝트 없음</span>
+              <button class="btn secondary auto-w" style="height:26px;" onclick="App.clearDriveCache()">캐시 비우기</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="section" style="margin-bottom:0;">
+          <div class="section-title">
+            <span>호스트 연결 및 계정 로그인</span>
+            <button class="btn secondary auto-w" style="height:24px;" onclick="App.discoverHosts()">주변 호스트 찾기</button>
+          </div>
+          <div class="surface-group">
+            <div id="discoveredHostsBox" class="hidden" style="margin-bottom:8px;"></div>
+            <label for="inputHostUrl">호스트 연동 코드 또는 주소</label>
+            <input type="text" id="inputHostUrl" placeholder="HSB-... (Tailscale · 외부 보안 터널 · 내부망 코드)" />
+            <div class="grid-2" style="margin-top:8px;">
+              <div>
+                <label for="inputUsername">아이디</label>
+                <input type="text" id="inputUsername" placeholder="아이디" />
+              </div>
+              <div>
+                <label for="inputPassword">비밀번호</label>
+                <input type="password" id="inputPassword" placeholder="비밀번호" />
+              </div>
+            </div>
+            <button class="btn" style="margin-top:12px;" onclick="App.loginToHost()">로그인 및 드라이브 마운트</button>
+            <div id="authStatusMsg" style="font-size:12px;color:var(--text-secondary);margin-top:8px;"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 탭 2: 호스트 파일 탐색 및 즉시 열기 / 빈 가져오기 -->
+      <div id="tabBrowse" class="hidden">
+        <div class="section" style="margin-bottom:10px;">
+          <div class="row" style="margin-bottom:8px;">
+            <select id="selectHostRoot" style="flex:1;" onchange="App.browseHostDir(this.value)"></select>
+            <button class="btn secondary auto-w" onclick="App.browseHostParent()">상위 폴더</button>
+            <button class="btn secondary auto-w" onclick="App.toggleNewFolderBox()">새 폴더</button>
+          </div>
+          <div id="newFolderInlineBox" class="row hidden" style="margin-bottom:8px;">
+            <input type="text" id="inputNewFolderName" placeholder="새 폴더 이름 입력" style="flex:1;" />
+            <button class="btn auto-w" style="height:32px;" onclick="App.submitNewHostFolder()">생성</button>
+          </div>
+          <div class="row">
+            <div id="hostCurrentPathBox" class="path-bar">홈</div>
+            <button class="btn secondary auto-w" onclick="App.openCurrentBrowseDirInFinder()">파인더</button>
+          </div>
+        </div>
+
+        <div class="grid-3" style="margin-bottom:8px;">
+          <button class="btn secondary" onclick="App.selectMediaOnly()">미디어만 선택</button>
+          <button id="btnRangeMode" class="btn secondary" onclick="App.toggleRangeSelect()">구간 선택</button>
+          <button id="btnClearSel" class="btn secondary" disabled onclick="App.clearFileSelection()">선택 해제</button>
+        </div>
+        <div id="rangeHintBox" class="notice-box hidden" style="margin-top:0;margin-bottom:8px;"></div>
+
+        <div id="hostFsList" class="list-box">
+          <div class="list-row"><span class="row-meta">호스트에 로그인하면 스토리지 목록이 표시됩니다.</span></div>
+        </div>
+
+        <div class="section" style="margin-top:12px;margin-bottom:0;">
+          <label for="inputTargetBin">가져올 Premiere Pro 빈 이름 (선택)</label>
+          <input type="text" id="inputTargetBin" placeholder="비워두면 프로젝트 루트에 즉시 연결" style="margin-bottom:8px;" />
+          <div class="grid-2">
+            <button id="btnImportAll" class="btn secondary" onclick="App.importAllMediaInFolder()">폴더 전체 빈 연결</button>
+            <button id="btnImportSelected" class="btn" disabled onclick="App.importCheckedHostFiles()">선택 미디어 빈 연결</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 탭 3: 5대 작업 환경 동기화 -->
+      <div id="tabEnv" class="hidden">
+        <div class="section" style="margin-bottom:0;">
+          <div class="section-title"><span>호스트 5대 작업 환경 동기화</span></div>
+          <div class="surface-group">
+            <div style="display:flex;flex-direction:column;gap:4px;margin-bottom:12px;">
+              <label class="check-row"><input type="checkbox" id="chk_fonts" checked /> 설치된 폰트 (~/Library/Fonts)</label>
+              <label class="check-row"><input type="checkbox" id="chk_mogrts" checked /> 자막 및 모션 템플릿 (.mogrt)</label>
+              <label class="check-row"><input type="checkbox" id="chk_luts" checked /> 색보정 필터 (Lumetri LUT)</label>
+              <label class="check-row"><input type="checkbox" id="chk_presets" checked /> 이펙트 프리셋 및 단축키</label>
+              <label class="check-row"><input type="checkbox" id="chk_plugins" checked /> 외부 비디오·오디오 플러그인 점검</label>
+            </div>
+            <div class="grid-2">
+              <button id="btnCepCompareEnv" class="btn secondary" onclick="App.compareEnvironment()">호스트 환경과 비교</button>
+              <button id="btnCepMigrateEnv" class="btn" onclick="App.migrateEnvironment()">선택 항목 동기화</button>
+            </div>
+            <div id="envDiffBox" style="margin-top:12px;font-size:12px;color:var(--text-secondary);white-space:pre-line;"></div>
+            <div id="envPluginWarnBox" class="notice-box hidden"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== [2] 호스트 본체 화면 ==================== -->
+  <div id="viewHost" class="hidden">
+    <div class="pane">
+      <div class="section">
+        <div class="section-title">
+          <span>호스트 연동 코드 및 외부 연결</span>
+          <button id="btnCepToggleTunnel" class="btn secondary auto-w" style="height:24px;" onclick="App.toggleHostTunnel()">외부 터널 켜기</button>
+        </div>
+        <div class="surface-group">
+          <div id="hostTunnelStatusLine" style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">외부 인터넷 터널 상태를 확인하고 있습니다.</div>
+          <div id="hostPairingList" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <div id="hostEnvSummary" style="font-size:12px;color:var(--text-secondary);margin-top:10px;"></div>
+        </div>
+      </div>
+
+      <div class="section" style="margin-bottom:0;">
+        <div class="section-title"><span>VideoToolbox 하드웨어 스트리밍 상태</span></div>
+        <div class="surface-group">
+          <div class="grid-3">
+            <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+              <div class="row-meta">현재 코덱 티어</div>
+              <div id="hostMetricTier" class="mono" style="font-size:12px;font-weight:600;margin-top:2px;">고화질</div>
+            </div>
+            <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+              <div class="row-meta">활성 스트림</div>
+              <div id="hostMetricStreams" class="mono" style="font-size:12px;font-weight:600;margin-top:2px;">0개</div>
+            </div>
+            <div style="background:var(--raised);border:1px solid var(--hairline);border-radius:8px;padding:8px;">
+              <div class="row-meta">인코딩 지연</div>
+              <div id="hostMetricEncodeMs" class="mono" style="font-size:12px;font-weight:600;margin-top:2px;">대기 중</div>
+            </div>
+          </div>
+          <button class="btn secondary" style="margin-top:10px;" onclick="App.openMacApp()">HS Premiere Bridge 맥 앱 열기</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./js/CSInterface.js"></script>
+  <script src="./js/app.js"></script>
+</body>
+</html>

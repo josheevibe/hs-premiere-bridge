@@ -1,0 +1,2748 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>HS Premiere Bridge</title>
+<style>
+  /* MASTER.md — Graphite Neutral Ramp (Light & Dark) */
+  :root,
+  [data-theme="light"] {
+    --canvas: #fafafa;
+    --card: #ffffff;
+    --raised: #f4f4f5;
+    --raised-hover: #ebebee;
+    --hairline: rgba(23, 23, 23, 0.08);
+    --inset-hi: rgba(255, 255, 255, 0.7);
+    --text-primary: #171717;
+    --text-secondary: #525252;
+    --text-muted: #6e6e73;
+    --cta-bg: #171717;
+    --cta-bg-hover: #2b2b2e;
+    --cta-fg: #fafafa;
+    --accent: #0a84ff;
+    --positive: #16a34a;
+    --danger: #dc2626;
+    --scrim: rgba(15, 15, 16, 0.36);
+    --sidebar-fallback: rgba(243, 243, 244, 0.90);
+    --sidebar-active: rgba(23, 23, 23, 0.08);
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23525252' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --canvas: #141415;
+      --card: #19191b;
+      --raised: #232325;
+      --raised-hover: #2c2c2f;
+      --hairline: rgba(237, 237, 237, 0.08);
+      --inset-hi: rgba(255, 255, 255, 0.08);
+      --text-primary: #ededed;
+      --text-secondary: #b4b4bb;
+      --text-muted: #94949c;
+      --cta-bg: #ededed;
+      --cta-bg-hover: #ffffff;
+      --cta-fg: #141415;
+      --accent: #0a84ff;
+      --positive: #4cc38a;
+      --danger: #e5484d;
+      --scrim: rgba(0, 0, 0, 0.56);
+      --sidebar-fallback: rgba(15, 15, 16, 0.90);
+      --sidebar-active: rgba(255, 255, 255, 0.10);
+      --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+    }
+  }
+
+  [data-theme="dark"] {
+    --canvas: #141415;
+    --card: #19191b;
+    --raised: #232325;
+    --raised-hover: #2c2c2f;
+    --hairline: rgba(237, 237, 237, 0.08);
+    --inset-hi: rgba(255, 255, 255, 0.08);
+    --text-primary: #ededed;
+    --text-secondary: #b4b4bb;
+    --text-muted: #94949c;
+    --cta-bg: #ededed;
+    --cta-bg-hover: #ffffff;
+    --cta-fg: #141415;
+    --accent: #0a84ff;
+    --positive: #4cc38a;
+    --danger: #e5484d;
+    --scrim: rgba(0, 0, 0, 0.56);
+    --sidebar-fallback: rgba(15, 15, 16, 0.90);
+    --sidebar-active: rgba(255, 255, 255, 0.10);
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%23a1a1a6' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  }
+
+  * {
+    box-sizing: border-box;
+    font-style: normal;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: "Apple SD Gothic Neo", -apple-system, BlinkMacSystemFont, "Pretendard", "Noto Sans KR", sans-serif;
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.55;
+    letter-spacing: 0;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  input, select, textarea, .selectable {
+    user-select: text;
+    font-family: inherit;
+  }
+
+  .app-shell {
+    display: flex;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  .sidebar {
+    width: 232px;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--sidebar-fallback);
+    border-right: 1px solid var(--hairline);
+  }
+
+  .sidebar-header {
+    height: 52px;
+    padding: 0 12px 0 80px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    border-bottom: 1px solid var(--hairline);
+    flex-shrink: 0;
+  }
+
+  .live-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .live-dot.online {
+    background: var(--accent);
+  }
+
+  .live-dot.positive {
+    background: var(--positive);
+  }
+
+  .sidebar-role-tag {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .sidebar-nav {
+    flex: 1;
+    padding: 0 12px;
+    overflow-y: auto;
+  }
+
+  .nav-group-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 20px 8px 8px 8px;
+  }
+
+  .nav-group-label.sub {
+    padding-top: 24px;
+  }
+
+  .nav-item {
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    margin-bottom: 4px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 400;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .nav-item:hover {
+    background: var(--sidebar-active);
+    color: var(--text-primary);
+  }
+
+  .nav-item.active {
+    background: var(--sidebar-active);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .nav-item.active .ico-box {
+    color: var(--accent);
+  }
+
+  .ico-box {
+    width: 20px;
+    height: 20px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .ico {
+    width: 16px;
+    height: 16px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.65;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .sidebar-footer {
+    padding: 12px;
+    border-top: 1px solid var(--hairline);
+  }
+
+  .footer-caption {
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+    margin-bottom: 8px;
+    padding: 0 4px;
+  }
+
+  .role-segmented {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 8px;
+    background: var(--raised);
+    border: 1px solid var(--hairline);
+  }
+
+  .role-btn {
+    height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .role-btn.active {
+    background: var(--card);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .main-pane {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--canvas);
+  }
+
+  .unified-toolbar {
+    height: 52px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    border-bottom: 1px solid var(--hairline);
+    flex-shrink: 0;
+  }
+
+  .toolbar-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0;
+  }
+
+  .telemetry-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+  }
+
+  .banner-strip {
+    padding: 10px 20px;
+    background: var(--card);
+    border-bottom: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+  }
+
+  .progress-track {
+    width: 100%;
+    height: 4px;
+    background: var(--raised);
+    border-radius: 2px;
+    overflow: hidden;
+    margin-top: 8px;
+  }
+
+  .progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent);
+    transition: width 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .content-scroll {
+    flex: 1;
+    overflow-y: auto;
+    padding: 20px;
+  }
+
+  .content-flex-fill {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    padding: 20px;
+    gap: 12px;
+  }
+
+  .card {
+    background: var(--card);
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    padding: 16px;
+  }
+
+  .stack-16 {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+
+  .asym-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.25fr) minmax(268px, 0.85fr);
+    gap: 16px;
+    align-items: start;
+  }
+
+  .card-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin: 0 0 4px 0;
+    text-wrap: balance;
+  }
+
+  .card-desc {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin: 0 0 12px 0;
+  }
+
+  .card-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+
+  .field-group {
+    margin-bottom: 12px;
+  }
+
+  .field-label {
+    display: block;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-secondary);
+    margin: 0 0 4px 0;
+  }
+
+  .input, .select {
+    width: 100%;
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background-color: var(--raised);
+    color: var(--text-primary);
+    font-size: 13px;
+    transition: border-color 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .select {
+    -webkit-appearance: none;
+    appearance: none;
+    padding-right: 32px;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 10px center;
+    background-size: 14px 14px;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .input:focus, .select:focus, button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 0;
+  }
+
+  .mono {
+    font-family: "SF Mono", ui-monospace, Menlo, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .field-error {
+    font-size: 12px;
+    color: var(--danger);
+    margin-top: 6px;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .field-error .ico {
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+
+  .path-token {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    background: var(--raised);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: "Apple SD Gothic Neo", -apple-system, BlinkMacSystemFont, "SF Mono", sans-serif;
+    font-size: 12px;
+    color: var(--text-secondary);
+    min-width: 0;
+    flex: 1;
+  }
+
+  .path-token span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .btn-primary {
+    height: 32px;
+    padding: 0 16px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    background: var(--cta-bg);
+    color: var(--cta-fg);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    white-space: nowrap;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--cta-bg-hover);
+  }
+
+  .btn-secondary {
+    height: 32px;
+    padding: 0 12px;
+    border-radius: 8px;
+    border: 1px solid var(--hairline);
+    box-shadow: inset 0 1px 0 var(--inset-hi);
+    background: var(--raised);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background-color 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .btn-secondary:hover:not(:disabled) {
+    background: var(--raised-hover);
+  }
+
+  .btn-secondary.active-mode {
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .btn-primary:disabled, .btn-secondary:disabled {
+    opacity: 0.38;
+    cursor: default;
+  }
+
+  .btn-text-danger {
+    height: 28px;
+    padding: 0 8px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--danger);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .btn-text-danger:hover {
+    background: rgba(229, 72, 77, 0.1);
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+
+  .grid-3 {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    gap: 8px;
+  }
+
+  .metric-tile {
+    background: var(--raised);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+
+  .metric-label {
+    font-size: 12px;
+    color: var(--text-muted);
+    margin-bottom: 2px;
+  }
+
+  .metric-value {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .list-surface {
+    background: var(--card);
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 180px;
+  }
+
+  .inset-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .list-row {
+    min-height: 40px;
+    padding: 6px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: relative;
+  }
+
+  .list-row.compact {
+    padding: 6px 0;
+  }
+
+  .list-row + .list-row::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 16px;
+    right: 16px;
+    height: 1px;
+    background: var(--hairline);
+  }
+
+  .list-row.compact + .list-row.compact::before {
+    left: 0;
+    right: 0;
+  }
+
+  .list-row.clickable {
+    cursor: pointer;
+  }
+
+  .list-row.clickable:hover {
+    background: rgba(128, 128, 128, 0.06);
+  }
+
+  .row-main {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .row-title {
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .row-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+
+  .row-right-meta {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .control-well {
+    background: var(--raised);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    padding: 12px;
+    margin-bottom: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .sub-divider-row {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .edge-statusbar {
+    height: 28px;
+    padding: 0 16px;
+    border-top: 1px solid var(--hairline);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .modal-scrim {
+    position: fixed;
+    inset: 0;
+    background: var(--scrim);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+  }
+
+  .modal-sheet {
+    width: 440px;
+    max-width: calc(100vw - 48px);
+    max-height: 80vh;
+    overflow-y: auto;
+    background: var(--card);
+    border: 1px solid var(--hairline);
+    border-radius: 16px;
+    padding: 20px;
+  }
+
+  .hidden {
+    display: none !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      transition: none !important;
+    }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- Left Vibrancy Sidebar (232pt) -->
+  <aside class="sidebar" aria-label="주 메뉴">
+    <div class="sidebar-header" id="sidebarDragZone">
+      <span id="sidebarDot" class="live-dot"></span>
+      <span id="sidebarRoleLabel" class="sidebar-role-tag">호스트 본체</span>
+    </div>
+
+    <nav class="sidebar-nav">
+      <div class="nav-group-label">연결 및 디스크</div>
+      <button class="nav-item active" id="nav_connect" onclick="UI.selectSection('connect')">
+        <span class="ico-box" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </span>
+        <span>연결 및 드라이브</span>
+      </button>
+      <button class="nav-item" id="nav_streaming" onclick="UI.selectSection('streaming')">
+        <span class="ico-box" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        </span>
+        <span>Fluid 스트리밍</span>
+      </button>
+
+      <div class="nav-group-label sub">편집 및 환경</div>
+      <button class="nav-item" id="nav_browser" onclick="UI.selectSection('browser')">
+        <span class="ico-box" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
+        </span>
+        <span>호스트 파일 탐색</span>
+      </button>
+      <button class="nav-item" id="nav_environment" onclick="UI.selectSection('environment')">
+        <span class="ico-box" aria-hidden="true">
+          <svg class="ico" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>
+        </span>
+        <span>작업 환경 동기화</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-footer">
+      <div class="footer-caption">이 맥의 동작 역할</div>
+      <div class="role-segmented" role="tablist">
+        <button id="roleBtnHost" class="role-btn active" onclick="UI.switchRole('host')">호스트 본체</button>
+        <button id="roleBtnRemote" class="role-btn" onclick="UI.switchRole('remote')">리모트 편집</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Right Main Content Area -->
+  <main class="main-pane">
+    <header class="unified-toolbar" id="toolbarDragZone">
+      <h1 class="toolbar-title" id="sectionTitle">연결 및 드라이브</h1>
+      <div class="telemetry-status">
+        <span id="toolbarDot" class="live-dot"></span>
+        <span id="toolbarStatusText">상태 확인 중</span>
+      </div>
+    </header>
+
+    <!-- Commercial Auto-Update Strip (Auto-shown when Host P2P or GitHub has newer version) -->
+    <div id="updateBanner" class="banner-strip hidden" style="flex-direction:column;align-items:stretch;gap:8px;border-bottom:1px solid rgba(10,132,255,0.35);">
+      <div class="row" style="justify-content:space-between;gap:12px;">
+        <div style="min-width:0;flex:1;">
+          <div class="row" style="gap:8px;">
+            <span class="live-dot online"></span>
+            <span id="updateBannerTitle" style="font-size:12px;font-weight:600;color:var(--text-primary);">새 버전 업데이트가 준비되었습니다</span>
+          </div>
+          <div id="updateBannerSub" class="row-sub" style="margin-top:2px;">DMG 복사 없이 클릭 한 번으로 자동 설치 후 재실행됩니다.</div>
+        </div>
+        <div id="updateBannerActions" class="row" style="flex-shrink:0;gap:8px;">
+          <button class="btn-secondary" style="height:26px;padding:0 10px;" onclick="UI.dismissUpdateBanner()">나중에</button>
+          <button id="btnApplySelfUpdate" class="btn-primary" style="width:auto;height:26px;padding:0 12px;" onclick="UI.startSelfUpdate()">지금 업데이트 및 재실행</button>
+        </div>
+      </div>
+      <div id="updateProgressTrack" class="progress-track hidden" style="margin-top:0;">
+        <div id="updateProgressFill" class="progress-fill" style="width:0%;"></div>
+      </div>
+    </div>
+
+    <!-- Active Progress Strip -->
+    <div id="progressBanner" class="banner-strip hidden" style="flex-direction:column;align-items:stretch;">
+      <div class="row" style="justify-content:space-between;">
+        <span id="progressTitle">작업을 처리하고 있습니다.</span>
+        <span id="progressPct" class="mono">0%</span>
+      </div>
+      <div class="progress-track"><div id="progressBar" class="progress-fill"></div></div>
+    </div>
+
+    <!-- Inline Status / Error Notice -->
+    <div id="noticeBanner" class="banner-strip hidden">
+      <div class="row">
+        <span id="noticeIcon" class="ico-box" aria-hidden="true"></span>
+        <span id="noticeText"></span>
+      </div>
+      <button class="btn-secondary" style="height:24px;padding:0 8px;" onclick="UI.clearNotice()" aria-label="알림 닫기">닫기</button>
+    </div>
+
+    <!-- ==================== SECTION 1: 연결 및 로컬 드라이브 ==================== -->
+    <section id="sec_connect" class="content-scroll">
+      <div class="stack-16">
+        <!-- Host Only: One-Time Full Disk Access Setup Card (Auto-hidden once granted) -->
+        <div id="hostVolumePermCard" class="card hidden" style="border-color:var(--accent);">
+          <div class="row" style="justify-content:space-between;gap:16px;">
+            <div>
+              <h2 class="card-title" style="margin-bottom:4px;">호스트 전체 디스크 접근 권한 설정 (폴더별 권한 팝업 영구 해제)</h2>
+              <p class="card-desc" style="margin:0;">리모트에서 탐색할 때마다 데스크탑·문서·다운로드·NAS 폴더별로 호스트에 권한 창이 뜨지 않도록, 전체 디스크 접근 권한에서 HS Premiere Bridge를 한 번만 켜 주세요.</p>
+            </div>
+            <div class="row" style="flex-shrink:0;">
+              <button class="btn-secondary" onclick="UI.requestVolumeAccess()">기본 폴더 일괄 허용</button>
+              <button class="btn-primary" style="width:auto;padding:0 14px;" onclick="UI.openFullDiskAccess()">전체 디스크 권한 열기</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Remote Only: Bidirectional Host Virtual Drive Mount Hero Card -->
+        <div id="remoteDriveHeroCard" class="card hidden">
+          <div class="row" style="justify-content:space-between;gap:16px;margin-bottom:10px;">
+            <div>
+              <div class="row" style="gap:8px;margin-bottom:2px;">
+                <span id="driveMountDot" class="live-dot"></span>
+                <h2 class="card-title" id="driveMountTitle" style="margin:0;">호스트 가상 로컬 드라이브 대기 중</h2>
+              </div>
+              <p class="card-desc" id="driveMountDesc" style="margin:0;">호스트에 로그인하면 파인더(Finder)에서 로컬 디스크처럼 호스트 프로젝트를 바로 열고 Cmd+S로 저장할 수 있습니다.</p>
+            </div>
+            <div class="row" style="flex-shrink:0;">
+              <button id="btnOpenDriveFinder" class="btn-secondary hidden" onclick="UI.openMountedDriveInFinder()">파인더에서 열기</button>
+              <button id="btnToggleDriveMount" class="btn-secondary active-mode" onclick="UI.toggleDriveMount()">드라이브 마운트</button>
+            </div>
+          </div>
+
+          <div class="sub-divider-row" style="margin-top:10px;padding-top:10px;">
+            <div class="row-main">
+              <div style="font-size:12px;font-weight:500;" id="exactMirrorStatusTitle">호스트 동일 경로(/Volumes/NAS 등) 미러 연결 및 자동 경로 호환</div>
+              <div class="row-sub" id="exactMirrorStatusDesc">마운트 드라이브에서 .prproj를 열면 경로가 자동 호환되며, 동일 볼륨 미러를 연결하면 /Volumes 경로가 1:1 일치합니다.</div>
+            </div>
+            <button id="btnExactMirrors" class="btn-secondary" style="height:28px;" onclick="UI.enableExactPathMirrors()">/Volumes 동일 경로 연결</button>
+          </div>
+        </div>
+
+        <!-- Host Mode Asymmetric Grid -->
+        <div id="connectHostGrid" class="asym-grid">
+          <div class="card">
+            <div id="hostInitialSetupBox">
+              <h2 class="card-title">호스트 관리자 계정 만들기</h2>
+              <p class="card-desc">외부 리모트 맥북에서 이 본체 맥에 연결할 때 사용할 아이디와 비밀번호를 등록합니다.</p>
+              <div class="field-group">
+                <label class="field-label" for="hostAdminId">관리자 아이디</label>
+                <input class="input" id="hostAdminId" type="text" placeholder="예: studio" oninput="UI.clearFieldError('hostSetupErr')" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="hostAdminPw">비밀번호 (4자 이상)</label>
+                <input class="input" id="hostAdminPw" type="password" placeholder="비밀번호 입력" oninput="UI.clearFieldError('hostSetupErr')" />
+              </div>
+              <div id="hostSetupErr" class="field-error hidden"></div>
+              <button class="btn-primary" style="margin-top:8px;" onclick="UI.submitInitialHostAccount()">관리자 계정 생성</button>
+            </div>
+
+            <div id="hostPairingCodesBox" class="hidden">
+              <h2 class="card-title">리모트 맥북 연결용 연동 코드</h2>
+              <p class="card-desc">리모트 맥북에서 아래 코드를 입력해 로그인하면 호스트 파일시스템이 실시간 Fluid 스트리밍 드라이브로 연결됩니다.</p>
+
+              <div class="control-well">
+                <div class="row-main">
+                  <div class="row" style="margin-bottom:2px;">
+                    <span id="hostTunnelDot" class="live-dot"></span>
+                    <span id="hostTunnelTitle" style="font-size:13px;font-weight:600;">외부 인터넷 보안 터널 (추가 설치 불필요)</span>
+                  </div>
+                  <div id="hostTunnelDesc" class="row-sub">공유기 설정이나 VPN 없이 외부 접속용 암호화 HTTPS 코드를 발급합니다.</div>
+                </div>
+                <button id="btnToggleTunnel" class="btn-primary" style="width:auto;padding:0 14px;" onclick="UI.togglePublicTunnel()">외부 터널 켜기</button>
+              </div>
+
+              <div id="pairingCodesList" class="inset-list"></div>
+              <div id="hostTailscaleRow" class="sub-divider-row"></div>
+            </div>
+          </div>
+
+          <div class="stack-16">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title" style="margin:0;">접속 허용 계정</h2>
+                <button id="btnOpenAddUser" class="btn-secondary hidden" style="height:28px;" onclick="UI.openModal('modalAddUser', this)">계정 추가</button>
+              </div>
+              <div id="hostUsersList" class="inset-list">
+                <div class="row-sub">좌측에서 관리자 계정을 먼저 생성해 주세요.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="row" style="justify-content:space-between;gap:12px;">
+                <div>
+                  <div style="font-size:13px;font-weight:600;" id="pluginCardTitleHost">Premiere 컴패니언 확장</div>
+                  <div class="row-sub">앱 실행 시 최신 버전으로 자동 설치됩니다.</div>
+                </div>
+                <button class="btn-secondary" style="height:28px;" onclick="UI.installPlugin()">재설치</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Remote Mode Asymmetric Grid -->
+        <div id="connectRemoteGrid" class="asym-grid hidden">
+          <div class="card">
+            <h2 class="card-title">호스트 본체 로그인 및 자동 마운트</h2>
+            <p class="card-desc">한 번 로그인하면 호스트 로컬 드라이브 마운트와 Premiere Pro 컴패니언 패널이 동시에 자동 연동됩니다.</p>
+
+            <div class="field-group">
+              <label class="field-label" for="remoteCodeInput">호스트 연동 코드 또는 주소</label>
+              <input class="input mono" id="remoteCodeInput" type="text" placeholder="HSB-... (Tailscale · 외부 터널 · 내부망 코드)" oninput="UI.clearFieldError('remoteLoginErr')" />
+            </div>
+
+            <div class="grid-2">
+              <div class="field-group">
+                <label class="field-label" for="remoteUserInput">아이디</label>
+                <input class="input" id="remoteUserInput" type="text" placeholder="아이디 입력" oninput="UI.clearFieldError('remoteLoginErr')" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="remotePassInput">비밀번호</label>
+                <input class="input" id="remotePassInput" type="password" placeholder="비밀번호 입력" oninput="UI.clearFieldError('remoteLoginErr')" />
+              </div>
+            </div>
+
+            <div id="remoteLoginErr" class="field-error hidden"></div>
+
+            <div class="row" style="margin-top:8px;">
+              <button id="btnRemoteLogout" class="btn-secondary hidden" onclick="UI.logoutRemote()">연결 해제</button>
+              <button id="btnRemoteLogin" class="btn-primary" onclick="UI.submitRemoteLogin()">로그인 및 드라이브 마운트</button>
+            </div>
+          </div>
+
+          <div class="stack-16">
+            <div class="card">
+              <div class="card-head-row">
+                <h2 class="card-title" style="margin:0;">주변 호스트 맥 찾기</h2>
+                <button id="btnDiscoverHosts" class="btn-secondary" style="height:28px;" onclick="UI.discoverHosts()">자동 검색</button>
+              </div>
+              <div id="discoveredHostsList" class="inset-list">
+                <div class="row-sub">같은 네트워크에 켜져 있는 호스트 맥을 자동으로 찾습니다.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title" style="margin-bottom:4px;">네트워크 P2P 가속 상태</h2>
+              <p class="card-desc" style="margin-bottom:10px;">실시간 스트리밍 반응 속도는 Tailscale P2P 직결에서 가장 빠릅니다.</p>
+              <div id="remoteTailscaleRow" class="row" style="justify-content:space-between;gap:8px;">
+                <span class="row-sub">상태 확인 중</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 2: Fluid 실시간 스트리밍 엔진 & 하이브리드 모니터 ==================== -->
+    <section id="sec_streaming" class="content-scroll hidden">
+      <div class="stack-16">
+        <div class="asym-grid">
+          <div class="card">
+            <h2 class="card-title">Apple Silicon VideoToolbox Fluid 실시간 스트리밍 엔진</h2>
+            <p class="card-desc">사전 프록시 변환 없이 타임라인 플레이헤드 구간(0.5초 단위 GOP)만 하드웨어 미디어 엔진으로 실시간 경량 압축해 전송합니다.</p>
+
+            <div class="field-group">
+              <label class="field-label" for="fluidPolicySelect">실시간 스트리밍 화질 및 하이브리드 부하 제어</label>
+              <select id="fluidPolicySelect" class="select" onchange="UI.changeFluidPolicy(this.value)">
+                <option value="auto">자동 · 실시간 부하 감지 하이브리드 전환 (권장 · 단일 고화질 ↔ 멀티캠 초경량)</option>
+                <option value="high">고화질 고정 · 단일/2캠 정밀 편집용 (4.5 Mbps)</option>
+                <option value="balanced">균형 고정 · 일반 다중 트랙 편집용 (2.2 Mbps)</option>
+                <option value="turbo">초경량 고속 고정 · 다중 멀티캠 및 저속 와이파이용 (1.15 Mbps)</option>
+              </select>
+            </div>
+
+            <div class="grid-3" style="margin-top:12px;">
+              <div class="metric-tile">
+                <div class="metric-label">현재 활성 스트리밍 티어</div>
+                <div class="metric-value" id="metricActiveTier">고화질 (4.5 Mbps)</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">동시 활성 영상 스트림</div>
+                <div class="metric-value" id="metricActiveStreams">0개</div>
+              </div>
+              <div class="metric-tile">
+                <div class="metric-label">하드웨어 인코딩 응답</div>
+                <div class="metric-value" id="metricEncodeMs">- ms</div>
+              </div>
+            </div>
+
+            <div class="sub-divider-row">
+              <div class="row-main">
+                <div style="font-size:12px;font-weight:500;">Premiere Pro 무결성 핸들링 규칙 활성화됨</div>
+                <div class="row-sub">원본 해상도 좌표(Scale)·타임코드·다채널 PCM 오디오 1:1 보존 · 투명 알파(ProRes 4444) 자동 원본 직결</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="stack-16">
+            <div class="card">
+              <h2 class="card-title">로컬 SSD 스트리밍 캐시</h2>
+              <p class="card-desc">한 번 재생하거나 선행 프리페치된 구간은 로컬 SSD에서 0.1ms 만에 즉시 재생됩니다.</p>
+
+              <div class="control-well" style="margin-bottom:12px;">
+                <div>
+                  <div style="font-size:13px;font-weight:600;" id="cacheSizeTitle">0.0 MB 사용 중</div>
+                  <div class="row-sub tabular" id="cacheSubStats">캐시 적중 0회 · 스트리밍 수신 0 GOP</div>
+                </div>
+                <button class="btn-secondary" style="height:28px;" onclick="UI.clearDriveCache()">캐시 비우기</button>
+              </div>
+
+              <div class="row-sub">최대 16 GB 한도 내에서 오래된 블록부터 자동으로 정리됩니다.</div>
+            </div>
+
+            <div class="card">
+              <h2 class="card-title" style="margin-bottom:6px;">현재 Premiere Pro 연동 상태</h2>
+              <div class="path-token">
+                <span id="livePremiereProjToken">Premiere Pro 활성 프로젝트 대기 중</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 3: 호스트 파일 탐색 & 즉시 열기 ==================== -->
+    <section id="sec_browser" class="content-flex-fill hidden">
+      <div class="row">
+        <select id="browserRootSelect" class="select" style="width:176px;flex-shrink:0;" onchange="UI.browseDir(this.value)"></select>
+        <div class="path-token"><span id="browserPathToken">홈</span></div>
+        <button id="btnParentDir" class="btn-secondary" onclick="UI.browseParent()">상위 폴더</button>
+        <button class="btn-secondary" onclick="UI.openModal('modalNewFolder', this)">새 폴더</button>
+        <button id="btnRevealInFinder" class="btn-secondary" onclick="UI.openCurrentHostDirInFinder()">파인더로 열기</button>
+      </div>
+
+      <div class="list-surface">
+        <div id="browserRows" class="inset-list"></div>
+      </div>
+
+      <div class="row" style="justify-content:space-between;">
+        <span class="row-sub">마운트된 드라이브에서 .prproj를 바로 열면 Fluid 실시간 스트리밍으로 재생되며, Cmd+S 저장 시 호스트 원본 경로로 저장됩니다.</span>
+      </div>
+    </section>
+
+    <!-- ==================== SECTION 4: 작업 환경 동기화 ==================== -->
+    <section id="sec_environment" class="content-scroll hidden">
+      <div class="card">
+        <h2 class="card-title">호스트 맥의 편집 환경을 이 맥에 동일하게 맞춥니다</h2>
+        <p class="card-desc">자막 폰트 깨짐이나 모션 그래픽 템플릿·프리셋 누락 없이 호스트와 동일한 상태로 편집할 수 있습니다.</p>
+
+        <div id="envCategoriesList" class="inset-list" style="margin-bottom:16px;"></div>
+
+        <div id="envManualPluginsBox" class="card hidden" style="background:var(--raised);margin-bottom:16px;padding:12px;">
+          <div style="font-size:12px;font-weight:600;margin-bottom:4px;">별도 라이선스 인스톨러로 설치해야 하는 상용 플러그인</div>
+          <div id="envManualPluginsText" class="row-sub"></div>
+        </div>
+
+        <div id="envLiveStatusBox" class="control-well hidden" style="flex-direction:column;align-items:stretch;gap:8px;margin-bottom:16px;">
+          <div class="row" style="justify-content:space-between;gap:12px;">
+            <div class="row" style="min-width:0;flex:1;gap:8px;">
+              <span id="envLiveDot" class="live-dot online"></span>
+              <span id="envLiveTitle" style="font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">작업 환경 상태 확인 중</span>
+            </div>
+            <span id="envLiveCounter" class="mono tabular" style="font-size:12px;color:var(--text-secondary);flex-shrink:0;">0%</span>
+          </div>
+          <div class="progress-track" style="height:6px;margin-top:0;background:var(--card);">
+            <div id="envLiveFill" class="progress-fill" style="width:0%;"></div>
+          </div>
+          <div id="envLiveDetail" class="row-sub"></div>
+        </div>
+
+        <div class="grid-2">
+          <button id="btnCompareEnv" class="btn-secondary" onclick="UI.compareEnv()">호스트 환경과 비교</button>
+          <button id="btnRunEnvSync" class="btn-primary" onclick="UI.migrateEnv()">선택 항목 동기화 (5개 분류)</button>
+        </div>
+      </div>
+    </section>
+
+    <footer id="edgeStatusBar" class="edge-statusbar">
+      <div class="row" style="gap:12px;min-width:0;flex:1;overflow:hidden;">
+        <span id="statusPremiereVer" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">감지된 앱: 확인 중</span>
+        <span id="statusPluginState" style="flex-shrink:0;">프리미어 확장: 확인 중</span>
+      </div>
+      <div class="row" style="gap:8px;flex-shrink:0;">
+        <span id="statusAppVer" class="mono">v3.1.0</span>
+        <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.checkForUpdatesManual()">업데이트 확인</button>
+        <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.openUpdateSettingsModal(this)">업데이트 설정</button>
+        <span id="statusPortInfo">로컬 포트 <span class="mono">19765</span></span>
+      </div>
+    </footer>
+  </main>
+</div>
+
+<!-- Modal 1: Add Editor Account -->
+<div id="modalAddUser" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="modalAddUserTitle">
+  <div class="modal-sheet">
+    <h2 id="modalAddUserTitle" class="card-title" style="font-size:15px;margin-bottom:16px;">새 작업자 계정 추가</h2>
+    <div class="field-group">
+      <label class="field-label" for="modalUserId">아이디</label>
+      <input class="input" id="modalUserId" type="text" placeholder="예: editor01" oninput="UI.clearFieldError('modalUserErr')" />
+    </div>
+    <div class="field-group">
+      <label class="field-label" for="modalUserDisplay">표시 이름 (선택)</label>
+      <input class="input" id="modalUserDisplay" type="text" placeholder="예: 김편집" />
+    </div>
+    <div class="field-group">
+      <label class="field-label" for="modalUserPw">비밀번호 (4자 이상)</label>
+      <input class="input" id="modalUserPw" type="password" placeholder="비밀번호 입력" oninput="UI.clearFieldError('modalUserErr')" />
+    </div>
+    <div id="modalUserErr" class="field-error hidden"></div>
+    <div class="grid-2" style="margin-top:16px;">
+      <button class="btn-secondary" onclick="UI.closeModal('modalAddUser')">취소</button>
+      <button class="btn-primary" onclick="UI.submitAdditionalUser()">계정 추가</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal 2: New Host Folder -->
+<div id="modalNewFolder" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="modalNewFolderTitle">
+  <div class="modal-sheet">
+    <h2 id="modalNewFolderTitle" class="card-title" style="font-size:15px;margin-bottom:12px;">호스트 새 폴더 만들기</h2>
+    <div class="path-token" style="margin-bottom:12px;"><span id="modalParentPathText">홈</span></div>
+    <div class="field-group">
+      <label class="field-label" for="modalFolderName">새 폴더 이름</label>
+      <input class="input" id="modalFolderName" type="text" placeholder="예: 52회_편집본" oninput="UI.clearFieldError('modalFolderErr')" />
+    </div>
+    <div id="modalFolderErr" class="field-error hidden"></div>
+    <div class="grid-2" style="margin-top:16px;">
+      <button class="btn-secondary" onclick="UI.closeModal('modalNewFolder')">취소</button>
+      <button class="btn-primary" onclick="UI.submitNewHostFolder()">폴더 생성</button>
+    </div>
+  </div>
+</div>
+
+<!-- Modal 3: Auto-Update & GitHub Releases Settings -->
+<div id="modalUpdateSettings" class="modal-scrim hidden" role="dialog" aria-modal="true" aria-labelledby="modalUpdateTitle">
+  <div class="modal-sheet">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px;">
+      <h2 id="modalUpdateTitle" class="card-title" style="font-size:15px;margin:0;">자동 업데이트 및 GitHub 연동 설정</h2>
+      <span id="modalCurVerBadge" class="mono row-sub">현재 v3.1.0</span>
+    </div>
+    <p class="card-desc" style="margin-bottom:14px;">별도 서버나 GitHub 설정이 없어도 호스트 본체 맥이 업데이트되면 리모트 맥북에서 자동으로 감지해 원클릭 설치합니다. GitHub 저장소를 등록하면 호스트와 리모트 모두 GitHub Releases에서도 업데이트를 받을 수 있습니다.</p>
+
+    <div class="field-group">
+      <label class="field-label" for="updChannelSelect">업데이트 배포 채널</label>
+      <select class="select" id="updChannelSelect">
+        <option value="auto">자동 감지 (호스트 본체 맥 직결 + GitHub Releases 병행)</option>
+        <option value="host">호스트 본체 맥 직결 배포만 사용 (GitHub 불필요)</option>
+        <option value="github">GitHub Releases 전용</option>
+      </select>
+    </div>
+
+    <div class="field-group">
+      <label class="field-label" for="updGithubRepo">GitHub 저장소 (기본 연동됨: josheevibe/hs-premiere-bridge)</label>
+      <input class="input" id="updGithubRepo" type="text" placeholder="josheevibe/hs-premiere-bridge" />
+    </div>
+
+    <div class="field-group">
+      <label class="field-label" for="updGithubToken">비공개(Private) 저장소 토큰 (선택 · 공개 저장소는 비워 둠)</label>
+      <input class="input" id="updGithubToken" type="password" placeholder="ghp_... (변경 시에만 입력)" />
+      <div id="updTokenHint" class="row-sub" style="margin-top:4px;"></div>
+    </div>
+
+    <div id="modalUpdateStatusBox" class="control-well" style="margin-top:12px;justify-content:space-between;">
+      <span id="modalUpdateStatusText" class="row-sub">버전 확인 대기 중</span>
+      <button class="btn-secondary" style="height:26px;padding:0 10px;" onclick="UI.checkForUpdatesManual(true)">지금 확인</button>
+    </div>
+
+    <div class="grid-2" style="margin-top:16px;">
+      <button class="btn-secondary" onclick="UI.closeModal('modalUpdateSettings')">닫기</button>
+      <button class="btn-primary" onclick="UI.saveUpdateSettings()">설정 저장</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const HOST_LOCAL = "http://127.0.0.1:19765";
+  const REMOTE_LOCAL = "http://127.0.0.1:19766";
+  const EXPECTED_VER = "3.1.0";
+
+  const ENV_CATEGORIES = [
+    { key: "fonts", title: "설치된 폰트", desc: "사용자 및 공용 서체를 ~/Library/Fonts에 복제합니다." },
+    { key: "mogrts", title: "자막 및 모션 템플릿 (.mogrt)", desc: "Premiere Pro 로컬 모션 그래픽 템플릿을 동기화합니다." },
+    { key: "luts", title: "색보정 필터 (Lumetri LUT)", desc: "Technical 및 Creative 커스텀 LUT 파일을 복제합니다." },
+    { key: "presets", title: "이펙트 프리셋 및 단축키", desc: "기존 설정을 백업한 뒤 프리셋(.prfpset)과 단축키(.kys)를 맞춥니다." },
+    { key: "plugins", title: "외부 비디오·오디오 플러그인", desc: "버전을 점검하고 포터블 플러그인 번들을 복사합니다." }
+  ];
+
+  const state = {
+    section: localStorage.getItem("hs.v3.section") || "connect",
+    role: localStorage.getItem("hs.role") || "host",
+    hostInput: localStorage.getItem("hs.hostInput") || "",
+    resolvedHostUrl: localStorage.getItem("hs.resolvedHostUrl") || HOST_LOCAL,
+    username: localStorage.getItem("hs.username") || "",
+    token: localStorage.getItem("hs.token") || "",
+    qualityPolicy: localStorage.getItem("hs.v3.policy") || "auto",
+    homeDir: "/Users/admin",
+    isPluginInstalled: false,
+    isRemoteAuthed: false,
+    connectedHostName: "",
+    hostFullDiskAccess: false,
+    virtualDrive: { mounted: false, mount_point: "", exact_mirrors: [], cache: {} },
+    fluidTelemetry: {},
+    hostEnvCounts: {},
+    envDiffSummary: null,
+    selectedEnvCats: new Set(["fonts", "mogrts", "luts", "presets", "plugins"]),
+    currentBrowsePath: localStorage.getItem("hs.currentBrowsePath") || "",
+    parentBrowsePath: "",
+    fsEntries: [],
+    lastModalTrigger: null,
+    tunnelBusy: false,
+    tunnelActive: false,
+    envSyncRunning: false,
+    lastSharedSessionTs: 0,
+    premiereLiveOnline: false,
+    appVersion: "3.1.0",
+    updateInfo: null,
+    updateDismissedVer: "",
+    updateRunning: false,
+    lastAutoUpdateCheckAt: 0,
+    reviewMockMode: false
+  };
+
+  function hasNativeBridge() {
+    return Boolean(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.nativeBridge);
+  }
+
+  function postNative(action, payload = {}) {
+    if (hasNativeBridge()) {
+      window.webkit.messageHandlers.nativeBridge.postMessage(Object.assign({ action }, payload));
+    }
+  }
+
+  let _httpReqSeq = 0;
+  const _pendingHttpMap = new Map();
+
+  function nativeFetchJson(fullUrl, opts = {}) {
+    return new Promise((resolve, reject) => {
+      const reqId = "req_" + (++_httpReqSeq) + "_" + Date.now();
+      const timer = setTimeout(() => {
+        if (_pendingHttpMap.has(reqId)) {
+          _pendingHttpMap.delete(reqId);
+          reject(new Error("요청 시간 초과"));
+        }
+      }, 32000);
+      _pendingHttpMap.set(reqId, { resolve, reject, timer });
+      postNative("httpRequest", {
+        reqId,
+        url: fullUrl,
+        method: opts.method || "GET",
+        headers: opts.headers || {},
+        body: typeof opts.body === "string" ? opts.body : ""
+      });
+    });
+  }
+
+  function decodePairingCodeJS(rawInput) {
+    const s = String(rawInput || "").trim();
+    if (!s) return "";
+    if (s.toUpperCase().startsWith("HSB-")) {
+      try {
+        let b64 = s.slice(4).trim().replace(/-/g, "+").replace(/_/g, "/");
+        while (b64.length % 4 !== 0) b64 += "=";
+        const decoded = atob(b64).trim();
+        if (decoded.startsWith("http://") || decoded.startsWith("https://")) return decoded.replace(/\/+$/, "");
+        if (decoded.includes(":")) return "http://" + decoded;
+      } catch (e) {
+        return "";
+      }
+      return "";
+    }
+    if (s.startsWith("http://") || s.startsWith("https://")) return s.replace(/\/+$/, "");
+    if (s.includes(".trycloudflare.com") || s.includes(".pinggy") || s.includes(".lhr.life")) return "https://" + s.replace(/\/+$/, "");
+    if (s.includes(":")) return "http://" + s.replace(/\/+$/, "");
+    return "http://" + s + ":19765";
+  }
+
+  function esc(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function formatPath(p) {
+    if (!p) return "홈";
+    let s = String(p).trim();
+    if (state.homeDir && s.startsWith(state.homeDir)) {
+      s = "홈" + s.slice(state.homeDir.length);
+    }
+    const parts = s.split("/").filter(Boolean);
+    return parts.length ? parts.join(" › ") : "홈";
+  }
+
+  function humanBytesJS(bytes) {
+    const n = Number(bytes || 0);
+    if (n <= 0) return "0.0 MB";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    if (n < 1024 * 1024 * 1024) return (n / (1024 * 1024)).toFixed(1) + " MB";
+    return (n / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+  }
+
+  const SVG = {
+    check: '<svg class="ico" style="color:var(--positive)" viewBox="0 0 24 24"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/></svg>',
+    warn: '<svg class="ico" style="color:var(--danger)" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>',
+    folder: '<svg class="ico" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>',
+    film: '<svg class="ico" style="color:var(--accent)" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M7 3v18"/><path d="M3 12h18"/><path d="M17 3v18"/></svg>',
+    video: '<svg class="ico" viewBox="0 0 24 24"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>',
+    audio: '<svg class="ico" viewBox="0 0 24 24"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></svg>',
+    image: '<svg class="ico" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>',
+    file: '<svg class="ico" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>',
+    chevRight: '<svg class="ico" style="width:14px;height:14px;" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+    user: '<svg class="ico" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>'
+  };
+
+  async function api(baseUrl, route, opts = {}) {
+    const reqOpts = Object.assign({}, opts);
+    reqOpts.headers = Object.assign({}, opts.headers || {});
+    if (state.token && !reqOpts.skipAuth) {
+      reqOpts.headers["X-Bridge-Token"] = state.token;
+    }
+    const fullUrl = String(baseUrl || "").replace(/\/+$/, "") + route;
+    if (hasNativeBridge()) return await nativeFetchJson(fullUrl, reqOpts);
+    const r = await fetch(fullUrl, reqOpts);
+    const data = await r.json();
+    data._httpStatus = r.status;
+    return data;
+  }
+
+  function showNotice(msg, isError = false) {
+    const banner = document.getElementById("noticeBanner");
+    document.getElementById("noticeIcon").innerHTML = isError ? SVG.warn : SVG.check;
+    document.getElementById("noticeText").innerText = msg;
+    banner.classList.remove("hidden");
+  }
+
+  function clearNotice() {
+    document.getElementById("noticeBanner").classList.add("hidden");
+  }
+
+  function setFieldError(id, msg) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (!msg) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+    } else {
+      el.classList.remove("hidden");
+      el.innerHTML = SVG.warn + "<span>" + esc(msg) + "</span>";
+    }
+  }
+
+  function clearFieldError(id) { setFieldError(id, ""); }
+
+  async function ensureLocalAgentUrl() {
+    const base = state.role === "host" ? HOST_LOCAL : REMOTE_LOCAL;
+    try {
+      const info = await api(base, "/api/auth/info", { skipAuth: true });
+      if (info && info.ok && info.version === EXPECTED_VER) return base;
+    } catch (e) {}
+    postNative("setRole", { role: state.role });
+    for (let i = 0; i < 8; i++) {
+      await new Promise((r) => setTimeout(r, 420));
+      try {
+        const info = await api(base, "/api/auth/info", { skipAuth: true });
+        if (info && info.ok && info.version === EXPECTED_VER) return base;
+      } catch (e) {}
+    }
+    return base;
+  }
+
+  async function waitTask(base, taskId, onProgress) {
+    const banner = document.getElementById("progressBanner");
+    banner.classList.remove("hidden");
+    let transientErrors = 0;
+    try {
+      while (true) {
+        let t = null;
+        try {
+          t = await api(base, "/api/tasks/" + taskId);
+          transientErrors = 0;
+        } catch (pollErr) {
+          transientErrors += 1;
+          if (transientErrors >= 6) throw pollErr;
+          await new Promise((r) => setTimeout(r, 800));
+          continue;
+        }
+        document.getElementById("progressTitle").innerText = t.message || "작업을 처리하고 있습니다.";
+        document.getElementById("progressPct").innerText = (t.percent || 0) + "%";
+        document.getElementById("progressBar").style.width = (t.percent || 0) + "%";
+        if (typeof onProgress === "function") {
+          try { onProgress(t); } catch (e) {}
+        }
+        if (t.status === "completed") return t.result || {};
+        if (t.status === "failed") throw new Error(t.error || "작업을 완료하지 못했습니다.");
+        await new Promise((r) => setTimeout(r, 450));
+      }
+    } finally {
+      setTimeout(() => banner.classList.add("hidden"), 800);
+    }
+  }
+
+  function selectSection(sec) {
+    if (!["connect", "streaming", "browser", "environment"].includes(sec)) sec = "connect";
+    state.section = sec;
+    localStorage.setItem("hs.v3.section", sec);
+    const titles = {
+      connect: "연결 및 드라이브",
+      streaming: "Fluid 실시간 스트리밍",
+      browser: "호스트 파일 탐색",
+      environment: "작업 환경 동기화"
+    };
+    document.getElementById("sectionTitle").innerText = titles[sec];
+    ["connect", "streaming", "browser", "environment"].forEach((k) => {
+      document.getElementById("nav_" + k).classList.toggle("active", k === sec);
+      document.getElementById("sec_" + k).classList.toggle("hidden", k !== sec);
+    });
+    if (!state.reviewMockMode && sec === "browser" && !state.fsEntries.length) {
+      loadHostRoots();
+    }
+    if (sec === "environment") renderEnvCategoryRows();
+  }
+
+  function switchRole(newRole) {
+    state.role = newRole;
+    localStorage.setItem("hs.role", newRole);
+    syncRoleUI();
+    postNative("setRole", { role: newRole });
+    if (!state.reviewMockMode) refreshState();
+  }
+
+  function syncRoleUI() {
+    const isHost = state.role === "host";
+    document.getElementById("roleBtnHost").classList.toggle("active", isHost);
+    document.getElementById("roleBtnRemote").classList.toggle("active", !isHost);
+    document.getElementById("sidebarRoleLabel").innerText = isHost ? "호스트 본체" : "리모트 맥북";
+    document.getElementById("connectHostGrid").classList.toggle("hidden", !isHost);
+    document.getElementById("connectRemoteGrid").classList.toggle("hidden", isHost);
+    document.getElementById("remoteDriveHeroCard").classList.toggle("hidden", isHost);
+    document.getElementById("hostVolumePermCard").classList.toggle("hidden", !(isHost && !state.hostFullDiskAccess));
+    document.getElementById("statusPortInfo").innerHTML = isHost
+      ? '호스트 포트 <span class="mono">19765</span>'
+      : '에이전트 포트 <span class="mono">19766</span>';
+  }
+
+  function updatePluginStatusUI(installed) {
+    state.isPluginInstalled = installed;
+    document.getElementById("statusPluginState").innerText =
+      "프리미어 확장: " + (state.premiereLiveOnline ? "실시간 연동 중" : (installed ? "설치됨" : "자동 준비 중"));
+  }
+
+  function setConnectionIndicators(online, text) {
+    document.getElementById("sidebarDot").className = "live-dot" + (online ? " online" : "");
+    document.getElementById("toolbarDot").className = "live-dot" + (online ? " positive" : "");
+    document.getElementById("toolbarStatusText").innerText = text;
+  }
+
+  function renderVirtualDriveUI(vd) {
+    state.virtualDrive = vd || { mounted: false, mount_point: "", exact_mirrors: [], cache: {} };
+    const mounted = Boolean(vd && vd.mounted && vd.mount_point);
+    const dot = document.getElementById("driveMountDot");
+    const title = document.getElementById("driveMountTitle");
+    const desc = document.getElementById("driveMountDesc");
+    const btnFinder = document.getElementById("btnOpenDriveFinder");
+    const btnToggle = document.getElementById("btnToggleDriveMount");
+
+    if (dot) dot.className = "live-dot" + (mounted ? " positive" : "");
+    if (title) {
+      title.innerText = mounted
+        ? "호스트 로컬 드라이브 마운트됨 (" + (vd.host_label || "호스트") + ")"
+        : "호스트 가상 로컬 드라이브 대기 중";
+    }
+    if (desc) {
+      desc.innerText = mounted
+        ? formatPath(vd.mount_point) + " · 파인더에서 .prproj를 바로 열고 Cmd+S로 호스트에 직접 저장합니다."
+        : "드라이브 마운트를 누르거나 호스트에 로그인하면 파인더에 로컬 볼륨으로 즉시 연결됩니다.";
+    }
+    if (btnFinder) btnFinder.classList.toggle("hidden", !mounted);
+    if (btnToggle) {
+      btnToggle.innerText = mounted ? "마운트 해제" : "드라이브 마운트";
+      btnToggle.classList.toggle("active-mode", !mounted);
+    }
+
+    const mirrors = (vd && vd.exact_mirrors) || [];
+    const mTitle = document.getElementById("exactMirrorStatusTitle");
+    const mBtn = document.getElementById("btnExactMirrors");
+    if (mTitle) {
+      mTitle.innerText = mirrors.length > 0
+        ? "동일 볼륨 경로 연결됨: " + mirrors.join(", ")
+        : "호스트 동일 경로(/Volumes/NAS 등) 미러 연결 및 자동 경로 호환";
+    }
+    if (mBtn) {
+      mBtn.innerText = mirrors.length > 0 ? "동일 경로 연결됨" : "/Volumes 동일 경로 연결";
+    }
+
+    const cache = (vd && vd.cache) || {};
+    document.getElementById("cacheSizeTitle").innerText = humanBytesJS(cache.disk_cache_bytes || 0) + " 사용 중";
+    document.getElementById("cacheSubStats").innerText =
+      "캐시 적중 " + (cache.cache_hits || 0) + "회 · 실시간 수신 " + (cache.network_gops || 0) + " GOP (" + humanBytesJS(cache.network_bytes || 0) + ")";
+  }
+
+  function renderFluidTelemetryUI(tel, cacheMetrics) {
+    state.fluidTelemetry = tel || {};
+    const tierLabels = {
+      high: "고화질 (4.5 Mbps)",
+      balanced: "균형 (2.2 Mbps)",
+      turbo: "초경량 멀티캠 (1.15 Mbps)"
+    };
+    const activeTier = (tel && tel.active_tier) || (cacheMetrics && cacheMetrics.last_host_tier) || "high";
+    const streams = (tel && tel.active_streams) || 0;
+    const encMs = (cacheMetrics && cacheMetrics.last_encode_ms) || (tel && tel.ewma_encode_ms) || 0;
+
+    document.getElementById("metricActiveTier").innerText = tierLabels[activeTier] || tierLabels.high;
+    document.getElementById("metricActiveStreams").innerText = streams + "개";
+    document.getElementById("metricEncodeMs").innerText = encMs > 0 ? Math.round(encMs) + " ms" : "대기 중";
+
+    if (tel && tel.quality_policy) {
+      state.qualityPolicy = tel.quality_policy;
+      const sel = document.getElementById("fluidPolicySelect");
+      if (sel && document.activeElement !== sel) sel.value = state.qualityPolicy;
+    }
+  }
+
+  async function refreshState() {
+    if (state.reviewMockMode) return;
+    postNative("pollLocalSharedFiles", {});
+    syncRoleUI();
+
+    if (state.role === "host") {
+      try {
+        const auth = await api(HOST_LOCAL, "/api/auth/info");
+        if (typeof auth.full_disk_access === "boolean") {
+          state.hostFullDiskAccess = auth.full_disk_access;
+          syncRoleUI();
+        }
+        const usersData = await api(HOST_LOCAL, "/api/auth/users");
+        const st = await api(HOST_LOCAL, "/api/status");
+        applyCommonHostStatus(st, true, "호스트 Fluid 서버 실행 중");
+        renderHostAuthUI(auth, usersData.users || []);
+        renderFluidTelemetryUI(st.fluid_telemetry || {}, null);
+      } catch (e) {
+        postNative("setRole", { role: "host" });
+        setConnectionIndicators(false, "호스트 서비스 시작 중");
+      }
+    } else {
+      let localCacheMetrics = null;
+      try {
+        const localInfo = await api(REMOTE_LOCAL, "/api/auth/info", { skipAuth: true });
+        if (!localInfo || localInfo.version !== EXPECTED_VER) {
+          postNative("setRole", { role: "remote" });
+        } else if (localInfo.tailscale) {
+          renderRemoteTailscaleUI(localInfo.tailscale);
+        }
+        const localSt = await api(REMOTE_LOCAL, "/api/status", { skipAuth: true });
+        if (localSt && localSt.virtual_drive) {
+          renderVirtualDriveUI(localSt.virtual_drive);
+          localCacheMetrics = localSt.virtual_drive.cache || null;
+        }
+      } catch (e) {
+        postNative("setRole", { role: "remote" });
+      }
+
+      try {
+        const st = await api(state.resolvedHostUrl, "/api/status");
+        if (st._httpStatus === 401 || st.auth_required) {
+          state.isRemoteAuthed = false;
+          setConnectionIndicators(false, "호스트 로그인 필요");
+          document.getElementById("btnRemoteLogout").classList.add("hidden");
+          return;
+        }
+        if (st.ok) {
+          state.isRemoteAuthed = true;
+          state.connectedHostName = st.hostname || "호스트";
+          applyCommonHostStatus(st, true, state.connectedHostName + (state.username ? " · " + state.username : ""));
+          renderFluidTelemetryUI(st.fluid_telemetry || {}, localCacheMetrics);
+          document.getElementById("btnRemoteLogout").classList.remove("hidden");
+          maybeAutoCheckForUpdates();
+        }
+      } catch (e) {
+        state.isRemoteAuthed = false;
+        setConnectionIndicators(false, "호스트 미연결");
+      }
+    }
+  }
+
+  function applyCommonHostStatus(st, online, statusText) {
+    if (!st || !st.ok) return;
+    setConnectionIndicators(online, statusText);
+    state.hostEnvCounts = st.env_counts || {};
+    const pApps = (st.adobe_apps && st.adobe_apps.premiere) || [];
+    document.getElementById("statusPremiereVer").innerText =
+      "감지된 앱: " + (pApps.length ? pApps[0].name : "미감지");
+    if (state.section === "environment") renderEnvCategoryRows();
+  }
+
+  function renderTailscaleActionRow(ts, isHost) {
+    const status = (ts && ts.status) || (ts && ts.connected ? "connected" : "not_installed");
+    if (status === "connected") {
+      const ipText = (ts.ips && ts.ips[0]) ? " (" + esc(ts.ips[0]) + ")" : "";
+      return (
+        '<div class="row-main">' +
+        '<div class="row" style="gap:6px;"><span class="live-dot positive"></span>' +
+        '<span style="font-size:12px;font-weight:500;">Tailscale P2P 초고속 직결됨</span>' +
+        '<span class="row-sub mono">' + ipText + "</span></div>" +
+        (isHost ? '<div class="row-sub">실시간 Fluid 스트리밍 편집에 가장 빠른 P2P 경로입니다.</div>' : "") +
+        "</div>"
+      );
+    }
+    if (status === "installed_offline") {
+      return (
+        '<div class="row-main"><div style="font-size:12px;font-weight:500;">Tailscale P2P (꺼짐)</div></div>' +
+        '<button class="btn-secondary" style="height:28px;" onclick="UI.handleTailscaleAction(\'open\')">Tailscale 열기</button>'
+      );
+    }
+    return (
+      '<div class="row-main"><div style="font-size:12px;font-weight:500;">Tailscale P2P 직결 옵션</div></div>' +
+      '<button class="btn-secondary" style="height:28px;" onclick="UI.handleTailscaleAction(\'download\')">설치 페이지</button>'
+    );
+  }
+
+  function renderRemoteTailscaleUI(ts) {
+    const box = document.getElementById("remoteTailscaleRow");
+    if (!box) return;
+    const status = (ts && ts.status) || (ts && ts.connected ? "connected" : "not_installed");
+    if (status === "connected") {
+      const ipText = (ts.ips && ts.ips[0]) ? " · " + esc(ts.ips[0]) : "";
+      box.innerHTML =
+        '<div class="row" style="gap:6px;"><span class="live-dot positive"></span>' +
+        '<span class="row-sub" style="color:var(--text-primary);font-weight:500;">Tailscale P2P 연결됨</span>' +
+        '<span class="row-sub mono">' + ipText + "</span></div>";
+    } else if (status === "installed_offline") {
+      box.innerHTML =
+        '<span class="row-sub">Tailscale 앱 꺼짐</span>' +
+        '<button class="btn-secondary" style="height:28px;" onclick="UI.handleTailscaleAction(\'open\')">Tailscale 열기</button>';
+    } else {
+      box.innerHTML =
+        '<span class="row-sub">Tailscale 미설치 (외부 터널 사용 가능)</span>' +
+        '<button class="btn-secondary" style="height:28px;" onclick="UI.handleTailscaleAction(\'download\')">Tailscale 설치</button>';
+    }
+  }
+
+  function renderHostAuthUI(auth, users) {
+    const hasAcc = Boolean(auth.has_accounts);
+    document.getElementById("hostInitialSetupBox").classList.toggle("hidden", hasAcc);
+    document.getElementById("hostPairingCodesBox").classList.toggle("hidden", !hasAcc);
+    document.getElementById("btnOpenAddUser").classList.toggle("hidden", !hasAcc);
+
+    if (hasAcc) {
+      const tun = auth.public_tunnel || {};
+      const isTunActive = Boolean(tun.active && tun.public_url);
+      const isTunStarting = state.tunnelBusy || tun.status === "starting";
+      state.tunnelActive = isTunActive;
+
+      const dotEl = document.getElementById("hostTunnelDot");
+      const titleEl = document.getElementById("hostTunnelTitle");
+      const descEl = document.getElementById("hostTunnelDesc");
+      const btnEl = document.getElementById("btnToggleTunnel");
+
+      if (isTunStarting) {
+        dotEl.className = "live-dot online";
+        titleEl.innerText = "외부 인터넷 보안 터널 연결 준비 중";
+        descEl.innerText = "암호화 HTTPS 경로와 연동 코드를 생성하고 있습니다.";
+        btnEl.className = "btn-secondary";
+        btnEl.disabled = true;
+        btnEl.innerText = "연결 준비 중";
+      } else if (isTunActive) {
+        dotEl.className = "live-dot positive";
+        titleEl.innerText = "외부 인터넷 보안 터널 실행 중";
+        descEl.innerText = "외부 어디서든 아래 외부 인터넷 연동 코드로 접속합니다.";
+        btnEl.className = "btn-secondary";
+        btnEl.disabled = false;
+        btnEl.innerText = "터널 끄기";
+      } else {
+        dotEl.className = "live-dot";
+        titleEl.innerText = "외부 인터넷 보안 터널 (추가 설치 불필요)";
+        descEl.innerText = (tun.status === "error" && tun.error)
+          ? tun.error
+          : "공유기 설정이나 VPN 없이 외부 접속용 암호화 HTTPS 코드를 발급합니다.";
+        btnEl.className = "btn-primary";
+        btnEl.style.width = "auto";
+        btnEl.style.padding = "0 14px";
+        btnEl.disabled = false;
+        btnEl.innerText = "외부 터널 켜기";
+      }
+
+      document.getElementById("pairingCodesList").innerHTML = (auth.pairing_codes || [])
+        .map((c) => {
+          const isExt = c.kind === "public_https" || c.kind === "tailscale";
+          const dotHtml = isExt ? '<span class="live-dot positive" style="display:inline-block;margin-right:6px;"></span>' : "";
+          return (
+            '<div class="list-row compact">' +
+            '<div class="row-main">' +
+            '<div class="row-sub" style="display:flex;align-items:center;">' + dotHtml + esc(c.label) + "</div>" +
+            '<div class="row-title mono selectable" title="' + esc(c.url || "") + '">' + esc(c.code) + "</div>" +
+            "</div>" +
+            '<button class="btn-secondary" onclick="UI.copyCode(\'' + esc(c.code) + '\')">코드 복사</button>' +
+            "</div>"
+          );
+        })
+        .join("");
+
+      const tsBox = document.getElementById("hostTailscaleRow");
+      if (tsBox) tsBox.innerHTML = renderTailscaleActionRow(auth.tailscale || {}, true);
+    }
+
+    document.getElementById("hostUsersList").innerHTML = !users.length
+      ? '<div class="row-sub">등록된 계정이 없습니다.</div>'
+      : users.map((u) => (
+          '<div class="list-row compact">' +
+          '<span class="ico-box" aria-hidden="true">' + SVG.user + "</span>" +
+          '<div class="row-main"><div class="row-title">' + esc(u.username) + '</div><div class="row-sub">' + (u.role === "admin" ? "관리자" : "편집자") + "</div></div>" +
+          (users.length > 1 ? '<button class="btn-text-danger" onclick="UI.deleteUser(\'' + esc(u.username) + '\')">삭제</button>' : "") +
+          "</div>"
+        )).join("");
+  }
+
+  /* ==================== Auth, Tunnel & Virtual Drive Actions ==================== */
+
+  async function submitInitialHostAccount() {
+    const u = document.getElementById("hostAdminId").value.trim();
+    const p = document.getElementById("hostAdminPw").value;
+    if (u.length < 2) return setFieldError("hostSetupErr", "아이디는 2자 이상 입력해 주세요.");
+    if (p.length < 4) return setFieldError("hostSetupErr", "비밀번호는 4자 이상 입력해 주세요.");
+
+    await ensureLocalAgentUrl();
+    const res = await api(HOST_LOCAL, "/api/auth/setup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: u, password: p })
+    });
+    if (!res.ok) return setFieldError("hostSetupErr", res.error || "계정을 생성하지 못했습니다.");
+    state.token = res.session.token;
+    state.username = u;
+    localStorage.setItem("hs.token", state.token);
+    localStorage.setItem("hs.username", u);
+    postNative("saveSharedSession", { role: "host", host_url: HOST_LOCAL, token: state.token, username: u });
+    showNotice("호스트 관리자 계정을 생성했습니다.");
+    await refreshState();
+  }
+
+  async function submitAdditionalUser() {
+    const u = document.getElementById("modalUserId").value.trim();
+    const d = document.getElementById("modalUserDisplay").value.trim();
+    const p = document.getElementById("modalUserPw").value;
+    if (u.length < 2) return setFieldError("modalUserErr", "아이디는 2자 이상 입력해 주세요.");
+    if (p.length < 4) return setFieldError("modalUserErr", "비밀번호는 4자 이상 입력해 주세요.");
+    const res = await api(HOST_LOCAL, "/api/auth/users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: u, password: p, display_name: d || u, role: "editor" })
+    });
+    if (!res.ok) return setFieldError("modalUserErr", res.error || "계정을 추가하지 못했습니다.");
+    document.getElementById("modalUserId").value = "";
+    document.getElementById("modalUserDisplay").value = "";
+    document.getElementById("modalUserPw").value = "";
+    closeModal("modalAddUser");
+    showNotice("작업자 계정을 추가했습니다.");
+    await refreshState();
+  }
+
+  async function deleteUser(uname) {
+    await api(HOST_LOCAL, "/api/auth/users/delete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: uname })
+    });
+    showNotice(uname + " 계정을 삭제했습니다.");
+    await refreshState();
+  }
+
+  function copyCode(code) {
+    postNative("copyClipboard", { text: code });
+    showNotice("연동 코드를 클립보드에 복사했습니다.");
+  }
+
+  async function togglePublicTunnel() {
+    if (state.reviewMockMode || state.tunnelBusy) return;
+    state.tunnelBusy = true;
+    try {
+      if (state.tunnelActive) {
+        await api(HOST_LOCAL, "/api/tunnel/stop", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        showNotice("외부 인터넷 보안 터널을 종료했습니다.");
+      } else {
+        const res = await api(HOST_LOCAL, "/api/tunnel/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        if (res.ok && res.pairing_code) {
+          postNative("copyClipboard", { text: res.pairing_code });
+          showNotice("외부 인터넷 연동 코드를 발급하여 복사했습니다.");
+        } else {
+          showNotice((res.tunnel && res.tunnel.error) || res.error || "외부 터널 시작에 실패했습니다.", true);
+        }
+      }
+    } finally {
+      state.tunnelBusy = false;
+      await refreshState();
+    }
+  }
+
+  function handleTailscaleAction(mode) {
+    if (mode === "open") postNative("launchTailscaleApp", {});
+    else postNative("openExternalUrl", { url: "https://tailscale.com/download/mac" });
+  }
+
+  function requestVolumeAccess() { postNative("requestVolumePermissions", { openSettings: false }); }
+  function openFullDiskAccess() { postNative("openFullDiskAccess", {}); }
+
+  async function discoverHosts() {
+    const btn = document.getElementById("btnDiscoverHosts");
+    btn.disabled = true;
+    btn.innerText = "검색 중";
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const res = await api(agent, "/api/remote/discover-hosts");
+      const hosts = res.hosts || [];
+      const box = document.getElementById("discoveredHostsList");
+      box.innerHTML = !hosts.length
+        ? '<div class="row-sub">발견된 호스트가 없습니다. 외부 망이라면 연동 코드를 입력해 주세요.</div>'
+        : hosts.map((h) => (
+            '<div class="list-row compact clickable" onclick="UI.chooseHost(\'' + esc(h.url) + '\')">' +
+            '<div class="row-main"><div class="row-title">' + esc(h.hostname) + '</div><div class="row-sub mono">' + esc(h.url) + "</div></div>" +
+            '<span class="ico-box">' + SVG.chevRight + "</span></div>"
+          )).join("");
+    } catch (e) {
+      showNotice("주변 호스트 검색에 실패했습니다.", true);
+    } finally {
+      btn.disabled = false;
+      btn.innerText = "자동 검색";
+    }
+  }
+
+  function chooseHost(url) {
+    document.getElementById("remoteCodeInput").value = url;
+    state.hostInput = url;
+  }
+
+  async function submitRemoteLogin() {
+    const raw = document.getElementById("remoteCodeInput").value.trim();
+    const u = document.getElementById("remoteUserInput").value.trim();
+    const p = document.getElementById("remotePassInput").value;
+    if (!raw) return setFieldError("remoteLoginErr", "호스트 연동 코드 또는 주소를 입력해 주세요.");
+
+    const hostUrl = decodePairingCodeJS(raw);
+    if (!hostUrl) return setFieldError("remoteLoginErr", "유효하지 않은 연동 코드 형식입니다.");
+
+    const btn = document.getElementById("btnRemoteLogin");
+    btn.disabled = true;
+    try {
+      const hostInfo = await api(hostUrl, "/api/auth/info", { skipAuth: true });
+      if (!hostInfo || !hostInfo.ok || hostInfo.service !== "hs_premiere_bridge") {
+        return setFieldError("remoteLoginErr", "해당 주소에서 호스트 서비스를 확인하지 못했습니다.");
+      }
+
+      if (hostInfo.auth_required) {
+        if (!u || !p) return setFieldError("remoteLoginErr", "아이디와 비밀번호를 모두 입력해 주세요.");
+        const loginRes = await api(hostUrl, "/api/auth/login", {
+          method: "POST",
+          skipAuth: true,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: u, password: p, device_name: "HS Premiere Bridge Fluid Mac" })
+        });
+        if (!loginRes.ok) return setFieldError("remoteLoginErr", loginRes.error || "로그인에 실패했습니다.");
+        state.token = loginRes.session.token;
+        state.username = loginRes.session.username;
+      }
+
+      state.hostInput = raw;
+      state.resolvedHostUrl = hostUrl;
+      localStorage.setItem("hs.hostInput", raw);
+      localStorage.setItem("hs.resolvedHostUrl", hostUrl);
+      localStorage.setItem("hs.username", state.username);
+      localStorage.setItem("hs.token", state.token);
+
+      postNative("saveSharedSession", {
+        role: "remote",
+        host_input: raw,
+        host_url: hostUrl,
+        token: state.token,
+        username: state.username
+      });
+
+      const agent = await ensureLocalAgentUrl();
+      const mntRes = await api(agent, "/api/remote/drive-mount", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_url: hostUrl, token: state.token })
+      });
+      if (mntRes && mntRes.virtual_drive) {
+        renderVirtualDriveUI(mntRes.virtual_drive);
+      }
+
+      showNotice("호스트에 연결하고 파인더 로컬 드라이브를 마운트했습니다.");
+      await refreshState();
+      await loadHostRoots();
+    } catch (e) {
+      setFieldError("remoteLoginErr", "호스트(" + hostUrl + ") 연결 실패: " + (e.message || "네트워크를 확인해 주세요."));
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function logoutRemote() {
+    try {
+      const agent = await ensureLocalAgentUrl();
+      await api(agent, "/api/remote/drive-unmount", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    } catch (e) {}
+    state.token = "";
+    state.isRemoteAuthed = false;
+    localStorage.setItem("hs.token", "");
+    postNative("saveSharedSession", { role: "remote", host_url: state.resolvedHostUrl, token: "", username: state.username });
+    showNotice("호스트 연결 및 드라이브 마운트를 해제했습니다.");
+    refreshState();
+  }
+
+  async function toggleDriveMount() {
+    if (state.reviewMockMode) return;
+    if (!state.resolvedHostUrl) return showNotice("먼저 호스트에 로그인해 주세요.", true);
+    const btn = document.getElementById("btnToggleDriveMount");
+    btn.disabled = true;
+    try {
+      const agent = await ensureLocalAgentUrl();
+      if (state.virtualDrive && state.virtualDrive.mounted) {
+        const res = await api(agent, "/api/remote/drive-unmount", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        renderVirtualDriveUI(res.virtual_drive);
+        showNotice("호스트 가상 드라이브 마운트를 해제했습니다.");
+      } else {
+        const res = await api(agent, "/api/remote/drive-mount", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host_url: state.resolvedHostUrl, token: state.token })
+        });
+        if (!res.ok) throw new Error((res.virtual_drive && res.virtual_drive.last_error) || res.error || "마운트 실패");
+        renderVirtualDriveUI(res.virtual_drive);
+        showNotice("호스트 파일시스템을 파인더 로컬 드라이브로 마운트했습니다.");
+      }
+    } catch (e) {
+      showNotice(e.message || "드라이브 마운트 제어에 실패했습니다.", true);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function openMountedDriveInFinder() {
+    if (state.virtualDrive && state.virtualDrive.mount_point) {
+      postNative("openLocalFile", { path: state.virtualDrive.mount_point });
+    }
+  }
+
+  async function enableExactPathMirrors() {
+    if (state.reviewMockMode) return;
+    try {
+      const agent = await ensureLocalAgentUrl();
+      if (!state.virtualDrive || !state.virtualDrive.mounted) {
+        await api(agent, "/api/remote/drive-mount", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host_url: state.resolvedHostUrl, token: state.token })
+        });
+      }
+      const res = await api(agent, "/api/remote/drive-exact-mirrors", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}"
+      });
+      if (res.error) throw new Error(res.error);
+      renderVirtualDriveUI(res.virtual_drive);
+      showNotice("호스트 외장·NAS 볼륨(/Volumes) 동일 경로 미러를 연결했습니다.");
+    } catch (e) {
+      showNotice(e.message || "동일 경로 미러 생성에 실패했습니다.", true);
+    }
+  }
+
+  async function changeFluidPolicy(policy) {
+    state.qualityPolicy = policy;
+    localStorage.setItem("hs.v3.policy", policy);
+    if (state.reviewMockMode) return;
+    try {
+      if (state.role === "host") {
+        const res = await api(HOST_LOCAL, "/api/fluid/policy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ policy })
+        });
+        if (res.telemetry) renderFluidTelemetryUI(res.telemetry, null);
+      } else {
+        const agent = await ensureLocalAgentUrl();
+        const res = await api(agent, "/api/remote/fluid-policy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ policy, host_url: state.resolvedHostUrl, token: state.token })
+        });
+        if (res.host_telemetry) renderFluidTelemetryUI(res.host_telemetry, res.virtual_drive && res.virtual_drive.cache);
+      }
+      showNotice("실시간 스트리밍 화질 제어 모드를 변경했습니다.");
+    } catch (e) {
+      showNotice("스트리밍 모드 변경에 실패했습니다.", true);
+    }
+  }
+
+  async function clearDriveCache() {
+    if (state.reviewMockMode) return;
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const res = await api(agent, "/api/remote/drive-clear-cache", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      if (res.virtual_drive) renderVirtualDriveUI(res.virtual_drive);
+      showNotice("로컬 SSD 스트리밍 캐시를 비웠습니다.");
+    } catch (e) {
+      showNotice("캐시를 비우지 못했습니다.", true);
+    }
+  }
+
+  /* ==================== Host File Browser & Direct Open ==================== */
+
+  function activeHostBase() {
+    return state.role === "host" ? HOST_LOCAL : state.resolvedHostUrl;
+  }
+
+  async function loadHostRoots() {
+    try {
+      const data = await api(activeHostBase(), "/api/fs/roots");
+      if (!data.ok) return;
+      if (data.host_home && state.role === "host") state.homeDir = data.host_home;
+      const sel = document.getElementById("browserRootSelect");
+      sel.innerHTML = (data.roots || [])
+        .map((r) => '<option value="' + esc(r.path) + '">' + esc(r.label) + "</option>")
+        .join("");
+      const target = state.currentBrowsePath || (data.roots[0] && data.roots[0].path) || "";
+      if (target) await browseDir(target);
+    } catch (e) {}
+  }
+
+  async function browseDir(dirPath) {
+    try {
+      const res = await api(activeHostBase(), "/api/fs/list?path=" + encodeURIComponent(dirPath));
+      if (res.error) return showNotice(res.error, true);
+      state.currentBrowsePath = res.current_path;
+      state.parentBrowsePath = res.parent_path || "";
+      state.fsEntries = res.entries || [];
+      localStorage.setItem("hs.currentBrowsePath", state.currentBrowsePath);
+      renderBrowserRows();
+    } catch (e) {
+      showNotice("폴더 목록을 불러오지 못했습니다.", true);
+    }
+  }
+
+  function browseParent() {
+    if (state.parentBrowsePath) browseDir(state.parentBrowsePath);
+  }
+
+  function renderBrowserRows() {
+    document.getElementById("browserPathToken").innerText = formatPath(state.currentBrowsePath);
+    document.getElementById("modalParentPathText").innerText = formatPath(state.currentBrowsePath);
+    document.getElementById("btnParentDir").disabled = !state.parentBrowsePath;
+
+    const rowsBox = document.getElementById("browserRows");
+    if (!state.fsEntries.length) {
+      rowsBox.innerHTML = '<div class="list-row"><span class="row-sub">폴더가 비어 있습니다.</span></div>';
+      return;
+    }
+
+    rowsBox.innerHTML = state.fsEntries.map((ent) => {
+      if (ent.kind === "dir") {
+        return (
+          '<div class="list-row clickable" onclick="UI.browseDir(\'' + esc(ent.path) + '\')">' +
+          '<span class="ico-box">' + SVG.folder + "</span>" +
+          '<div class="row-main"><div class="row-title">' + esc(ent.name) + "</div></div>" +
+          '<span class="ico-box">' + SVG.chevRight + "</span></div>"
+        );
+      }
+      if (ent.kind === "prproj") {
+        return (
+          '<div class="list-row">' +
+          '<span class="ico-box">' + SVG.film + "</span>" +
+          '<div class="row-main"><div class="row-title" style="font-weight:600;">' + esc(ent.name) + "</div></div>" +
+          '<span class="row-right-meta">' + esc(ent.size_human) + "</span>" +
+          '<button class="btn-secondary active-mode" style="height:28px;" onclick="UI.openHostPrprojDirectly(\'' + esc(ent.path) + '\')">Premiere에서 바로 열기</button>' +
+          "</div>"
+        );
+      }
+      const iconSvg = ent.kind === "video" ? SVG.video : ent.kind === "audio" ? SVG.audio : ent.kind === "image" ? SVG.image : SVG.file;
+      const modeTag = ent.kind === "video" ? "Fluid 실시간 스트림 · " : "";
+      return (
+        '<div class="list-row">' +
+        '<span class="ico-box">' + iconSvg + "</span>" +
+        '<div class="row-main"><div class="row-title">' + esc(ent.name) + "</div></div>" +
+        '<span class="row-right-meta">' + modeTag + esc(ent.size_human) + "</span>" +
+        "</div>"
+      );
+    }).join("");
+  }
+
+  async function ensureMountedLocalPathForHostPath(hostPath) {
+    if (state.role === "host") return hostPath;
+    const agent = await ensureLocalAgentUrl();
+    if (!state.virtualDrive || !state.virtualDrive.mounted || !state.virtualDrive.mount_point) {
+      const mnt = await api(agent, "/api/remote/drive-mount", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_url: state.resolvedHostUrl, token: state.token })
+      });
+      if (!mnt.ok || !mnt.virtual_drive || !mnt.virtual_drive.mount_point) {
+        throw new Error("호스트 드라이브 마운트에 실패했습니다.");
+      }
+      renderVirtualDriveUI(mnt.virtual_drive);
+    }
+    const mp = String(state.virtualDrive.mount_point).replace(/\/+$/, "");
+    return mp + (hostPath.startsWith("/") ? hostPath : "/" + hostPath);
+  }
+
+  async function openHostPrprojDirectly(hostPrprojPath) {
+    try {
+      const localMountedPath = await ensureMountedLocalPathForHostPath(hostPrprojPath);
+      postNative("openLocalFile", { path: localMountedPath });
+      showNotice("마운트된 로컬 드라이브에서 프로젝트를 열었습니다 (Cmd+S 저장 시 호스트 원본 경로에 바로 반영됩니다).");
+    } catch (e) {
+      showNotice(e.message || "프로젝트를 열지 못했습니다.", true);
+    }
+  }
+
+  async function openCurrentHostDirInFinder() {
+    if (!state.currentBrowsePath) return;
+    try {
+      const localDir = await ensureMountedLocalPathForHostPath(state.currentBrowsePath);
+      postNative("openLocalFile", { path: localDir });
+    } catch (e) {
+      showNotice(e.message || "파인더 폴더를 열지 못했습니다.", true);
+    }
+  }
+
+  async function submitNewHostFolder() {
+    const name = document.getElementById("modalFolderName").value.trim();
+    if (!name) return setFieldError("modalFolderErr", "폴더 이름을 입력해 주세요.");
+    try {
+      const res = await api(activeHostBase(), "/api/fs/mkdir", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ parent_path: state.currentBrowsePath, folder_name: name })
+      });
+      if (res.error) return setFieldError("modalFolderErr", res.error);
+      document.getElementById("modalFolderName").value = "";
+      closeModal("modalNewFolder");
+      showNotice("새 폴더를 생성했습니다.");
+      await browseDir(res.created_path);
+    } catch (e) {
+      setFieldError("modalFolderErr", "폴더를 생성하지 못했습니다.");
+    }
+  }
+
+  /* ==================== Environment Sync ==================== */
+
+  function renderEnvCategoryRows() {
+    const box = document.getElementById("envCategoriesList");
+    box.innerHTML = ENV_CATEGORIES.map((c) => {
+      const checked = state.selectedEnvCats.has(c.key);
+      const d = state.envDiffSummary ? state.envDiffSummary[c.key] : null;
+      const hostTotal = d ? d.host_total : (state.hostEnvCounts[c.key] || 0);
+      const needCnt = d ? d.need_auto_migrate : 0;
+      const rightText = d
+        ? (needCnt > 0 ? "동기화 대상 " + needCnt + "개 / 전체 " + hostTotal + "개" : "일치함 (" + hostTotal + "개)")
+        : "호스트 " + hostTotal + "개";
+      return (
+        '<div class="list-row compact clickable" onclick="UI.toggleEnvCat(\'' + c.key + '\')">' +
+        '<input type="checkbox" ' + (checked ? "checked" : "") + ' onclick="event.stopPropagation();UI.toggleEnvCat(\'' + c.key + '\')" />' +
+        '<div class="row-main"><div class="row-title">' + esc(c.title) + '</div><div class="row-sub">' + esc(c.desc) + "</div></div>" +
+        '<span class="row-right-meta">' + esc(rightText) + "</span></div>"
+      );
+    }).join("");
+
+    const syncBtn = document.getElementById("btnRunEnvSync");
+    const cnt = state.selectedEnvCats.size;
+    if (!state.envSyncRunning) {
+      syncBtn.disabled = cnt === 0;
+      syncBtn.innerText = cnt > 0 ? "선택 항목 동기화 (" + cnt + "개 분류)" : "선택 항목 동기화";
+    }
+  }
+
+  function toggleEnvCat(key) {
+    if (state.envSyncRunning) return;
+    if (state.selectedEnvCats.has(key)) state.selectedEnvCats.delete(key);
+    else state.selectedEnvCats.add(key);
+    renderEnvCategoryRows();
+  }
+
+  function setEnvLiveProgress({ stateKind, title, counter, pct, detail }) {
+    const box = document.getElementById("envLiveStatusBox");
+    box.classList.remove("hidden");
+    const dot = document.getElementById("envLiveDot");
+    const fill = document.getElementById("envLiveFill");
+    if (stateKind === "done") {
+      dot.className = "live-dot positive";
+      fill.style.background = "var(--positive)";
+    } else if (stateKind === "error") {
+      dot.className = "live-dot";
+      dot.style.background = "var(--danger)";
+      fill.style.background = "var(--danger)";
+    } else {
+      dot.className = "live-dot online";
+      dot.style.background = "";
+      fill.style.background = "var(--accent)";
+    }
+    document.getElementById("envLiveTitle").innerText = title || "";
+    document.getElementById("envLiveCounter").innerText = counter || "";
+    fill.style.width = Math.max(0, Math.min(100, pct || 0)) + "%";
+    document.getElementById("envLiveDetail").innerText = detail || "";
+  }
+
+  async function compareEnv(opts = {}) {
+    const silent = Boolean(opts && opts.silent);
+    const cmpBtn = document.getElementById("btnCompareEnv");
+    if (!silent) {
+      cmpBtn.disabled = true;
+      cmpBtn.innerText = "비교 확인 중...";
+      setEnvLiveProgress({ stateKind: "running", title: "호스트 환경 목록을 대조하고 있습니다", counter: "확인 중", pct: 35, detail: "폰트, 모션 템플릿, LUT, 프리셋 차이를 계산합니다." });
+    }
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const target = state.role === "host" ? HOST_LOCAL : state.resolvedHostUrl;
+      const res = await api(agent, "/api/remote/env-compare", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_url: target, token: state.token })
+      });
+      if (res.error) throw new Error(res.error);
+      state.envDiffSummary = res.summary || {};
+      renderEnvCategoryRows();
+      const manual = ((res.diff && res.diff.plugins) || []).filter((p) => String(p.action).includes("manual"));
+      const mBox = document.getElementById("envManualPluginsBox");
+      if (manual.length) {
+        mBox.classList.remove("hidden");
+        document.getElementById("envManualPluginsText").innerText = manual.map((m) => m.name).join(", ");
+      } else {
+        mBox.classList.add("hidden");
+      }
+      if (!silent) {
+        let totalNeed = 0;
+        Object.values(state.envDiffSummary).forEach((v) => { totalNeed += (v && v.need_auto_migrate) || 0; });
+        setEnvLiveProgress({
+          stateKind: "done",
+          title: totalNeed > 0 ? "비교 완료 · 동기화 대상 " + totalNeed + "개 항목" : "비교 완료 · 모든 항목이 호스트와 일치합니다",
+          counter: "100%",
+          pct: 100,
+          detail: totalNeed > 0 ? "우측 하단의 선택 항목 동기화를 누르면 자동 복제됩니다." : "추가로 설치할 누락 항목이 없습니다."
+        });
+      }
+    } catch (e) {
+      if (!silent) {
+        setEnvLiveProgress({ stateKind: "error", title: "환경 비교 실패", counter: "오류", pct: 100, detail: e.message || "" });
+        showNotice(e.message || "작업 환경을 비교하지 못했습니다.", true);
+      }
+    } finally {
+      if (!silent) {
+        cmpBtn.disabled = false;
+        cmpBtn.innerText = "호스트 환경과 비교";
+      }
+    }
+  }
+
+  async function migrateEnv() {
+    if (!state.selectedEnvCats.size || state.envSyncRunning) return;
+    const syncBtn = document.getElementById("btnRunEnvSync");
+    const cmpBtn = document.getElementById("btnCompareEnv");
+    state.envSyncRunning = true;
+    syncBtn.disabled = true;
+    cmpBtn.disabled = true;
+    setEnvLiveProgress({ stateKind: "running", title: "동기화 작업을 시작하고 있습니다", counter: "5%", pct: 5, detail: "로컬 에이전트와 호스트 매니페스트를 연결합니다." });
+
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const target = state.role === "host" ? HOST_LOCAL : state.resolvedHostUrl;
+      const res = await api(agent, "/api/remote/env-migrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ host_url: target, token: state.token, categories: Array.from(state.selectedEnvCats) })
+      });
+      if (res.error) throw new Error(res.error);
+      if (res.task_id) {
+        const done = await waitTask(agent, res.task_id, (t) => {
+          const pct = t.percent || 0;
+          syncBtn.innerText = "동기화 진행 중 · " + pct + "%";
+          setEnvLiveProgress({
+            stateKind: "running",
+            title: t.message || "동기화 중",
+            counter: (t.total > 1 ? (t.current || 0) + " / " + t.total + " · " : "") + pct + "%",
+            pct: Math.max(6, pct),
+            detail: "완료될 때까지 잠시만 기다려 주세요."
+          });
+        });
+        await compareEnv({ silent: true });
+        const instCnt = done.installed_count || 0;
+        const summaryTitle = instCnt > 0
+          ? "동기화 완료 · 총 " + instCnt + "개 항목을 새로 설치했습니다"
+          : "동기화 완료 · 선택한 모든 항목이 이미 호스트와 일치합니다";
+        setEnvLiveProgress({ stateKind: "done", title: summaryTitle, counter: "100%", pct: 100, detail: "Premiere Pro에서 호스트와 동일한 폰트·템플릿·프리셋을 바로 사용할 수 있습니다." });
+        showNotice(summaryTitle);
+      }
+    } catch (e) {
+      setEnvLiveProgress({ stateKind: "error", title: "동기화 도중 오류가 발생했습니다", counter: "오류", pct: 100, detail: e.message || "" });
+      showNotice(e.message || "동기화 실패", true);
+    } finally {
+      state.envSyncRunning = false;
+      cmpBtn.disabled = false;
+      renderEnvCategoryRows();
+    }
+  }
+
+  /* ==================== Modals & Native Bridge Callbacks ==================== */
+
+  function openModal(id, triggerBtn) {
+    state.lastModalTrigger = triggerBtn || document.activeElement;
+    const el = document.getElementById(id);
+    el.classList.remove("hidden");
+    const inp = el.querySelector("input");
+    if (inp) setTimeout(() => inp.focus(), 30);
+  }
+
+  function closeModal(id) {
+    document.getElementById(id).classList.add("hidden");
+    if (state.lastModalTrigger && typeof state.lastModalTrigger.focus === "function") {
+      state.lastModalTrigger.focus();
+    }
+  }
+
+  function installPlugin() { postNative("installPlugin", { role: state.role }); }
+
+  /* ==================== Commercial OTA Self-Update (Host P2P & GitHub Releases) ==================== */
+
+  function renderUpdateBanner() {
+    const banner = document.getElementById("updateBanner");
+    if (!banner) return;
+    if (state.updateRunning) {
+      banner.classList.remove("hidden");
+      return;
+    }
+    const info = state.updateInfo;
+    if (!info || !info.update_available || info.latest_version === state.updateDismissedVer) {
+      banner.classList.add("hidden");
+      return;
+    }
+    document.getElementById("updateBannerTitle").innerText =
+      "새 버전 v" + info.latest_version + " 업데이트 가능 (" + (info.source_label || "자동 배포") + ")";
+    document.getElementById("updateBannerSub").innerText =
+      info.release_notes || "DMG 파일 복사 없이 클릭 한 번으로 설치 후 자동 재실행됩니다.";
+    document.getElementById("updateBannerActions").classList.remove("hidden");
+    document.getElementById("updateProgressTrack").classList.add("hidden");
+    banner.classList.remove("hidden");
+  }
+
+  function dismissUpdateBanner() {
+    if (state.updateRunning) return;
+    if (state.updateInfo && state.updateInfo.latest_version) {
+      state.updateDismissedVer = state.updateInfo.latest_version;
+    }
+    document.getElementById("updateBanner").classList.add("hidden");
+  }
+
+  async function runUpdateCheck({ manual = false, insideModal = false } = {}) {
+    if (state.reviewMockMode || state.updateRunning) return;
+    state.lastAutoUpdateCheckAt = Date.now();
+    if (insideModal) {
+      document.getElementById("modalUpdateStatusText").innerText = "최신 버전을 확인하고 있습니다...";
+    }
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const res = await api(agent, "/api/update/check", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          current_version: state.appVersion || EXPECTED_VER,
+          role: state.role,
+          host_url: state.role === "remote" ? state.resolvedHostUrl : "",
+          token: state.token || ""
+        }),
+        skipAuth: true
+      });
+      if (res && res.ok) {
+        state.updateInfo = res;
+        if (manual) state.updateDismissedVer = "";
+        renderUpdateBanner();
+        if (insideModal) {
+          document.getElementById("modalUpdateStatusText").innerText = res.update_available
+            ? ("새 버전 v" + res.latest_version + " 발견됨 (" + (res.source_label || "") + ")")
+            : ("현재 최신 버전(v" + (state.appVersion || EXPECTED_VER) + ")을 사용 중입니다.");
+        } else if (manual) {
+          if (res.update_available) {
+            showNotice("새 버전 v" + res.latest_version + "이 준비되었습니다. 상단 배너의 지금 업데이트 및 재실행을 눌러 주세요.");
+          } else {
+            showNotice("현재 최신 버전(v" + (state.appVersion || EXPECTED_VER) + ")을 사용 중입니다.");
+          }
+        }
+      }
+    } catch (e) {
+      if (manual) showNotice("업데이트 확인 실패: " + (e.message || ""), true);
+      if (insideModal) document.getElementById("modalUpdateStatusText").innerText = "확인 실패: " + (e.message || "");
+    }
+  }
+
+  function maybeAutoCheckForUpdates() {
+    if (state.reviewMockMode || state.updateRunning) return;
+    if (Date.now() - state.lastAutoUpdateCheckAt < 60000) return;
+    runUpdateCheck({ manual: false, insideModal: false });
+  }
+
+  function checkForUpdatesManual(insideModal = false) {
+    runUpdateCheck({ manual: true, insideModal: Boolean(insideModal) });
+  }
+
+  function startSelfUpdate() {
+    if (!state.updateInfo || !state.updateInfo.download_url || state.updateRunning) return;
+    state.updateRunning = true;
+    const banner = document.getElementById("updateBanner");
+    banner.classList.remove("hidden");
+    document.getElementById("updateBannerActions").classList.add("hidden");
+    document.getElementById("updateProgressTrack").classList.remove("hidden");
+    document.getElementById("updateProgressFill").style.width = "5%";
+    document.getElementById("updateBannerTitle").innerText =
+      "HS Premiere Bridge v" + state.updateInfo.latest_version + " 자동 업데이트 진행 중";
+    document.getElementById("updateBannerSub").innerText = "패키지를 내려받고 있습니다...";
+
+    postNative("performSelfUpdate", {
+      downloadUrl: state.updateInfo.download_url,
+      assetKind: state.updateInfo.asset_kind || "zip",
+      targetVersion: state.updateInfo.latest_version || "",
+      expectedBytes: state.updateInfo.size_bytes || 0,
+      headers: state.updateInfo.download_headers || {}
+    });
+  }
+
+  async function openUpdateSettingsModal(triggerBtn) {
+    openModal("modalUpdateSettings", triggerBtn);
+    document.getElementById("modalCurVerBadge").innerText = "현재 v" + (state.appVersion || EXPECTED_VER);
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const res = await api(agent, "/api/update/config", { skipAuth: true });
+      if (res && res.config) {
+        document.getElementById("updChannelSelect").value = res.config.channel || "auto";
+        document.getElementById("updGithubRepo").value = res.config.github_repo || "";
+        document.getElementById("updGithubToken").value = "";
+        document.getElementById("updTokenHint").innerText = res.config.has_github_token
+          ? "저장된 비공개 토큰 있음 (비워두면 유지, 지우려면 __CLEAR__ 입력)"
+          : "공개 GitHub 저장소나 호스트 직결 업데이트는 토큰이 필요하지 않습니다.";
+      }
+    } catch (e) {}
+  }
+
+  async function saveUpdateSettings() {
+    try {
+      const agent = await ensureLocalAgentUrl();
+      const payload = {
+        channel: document.getElementById("updChannelSelect").value,
+        github_repo: document.getElementById("updGithubRepo").value.trim(),
+        github_token: document.getElementById("updGithubToken").value.trim()
+      };
+      const res = await api(agent, "/api/update/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        skipAuth: true
+      });
+      if (res && res.ok) {
+        closeModal("modalUpdateSettings");
+        showNotice("자동 업데이트 설정을 저장했습니다.");
+        runUpdateCheck({ manual: true, insideModal: false });
+      }
+    } catch (e) {
+      showNotice("업데이트 설정 저장 실패", true);
+    }
+  }
+
+  window.NativeCallbacks = {
+    onBootstrapInfo(info) {
+      if (info.appVersion) {
+        state.appVersion = info.appVersion;
+        const verEl = document.getElementById("statusAppVer");
+        if (verEl) verEl.innerText = "v" + info.appVersion;
+      }
+      if (info.homeDir) state.homeDir = info.homeDir;
+      if (typeof info.fullDiskAccess === "boolean") state.hostFullDiskAccess = info.fullDiskAccess;
+      updatePluginStatusUI(Boolean(info.isPluginInstalled));
+      if (info.sharedSession) this.applyIncomingSharedSession(info.sharedSession, true);
+      if (info.premiereLive) this.applyIncomingPremiereLive(info.premiereLive);
+
+      document.getElementById("remoteCodeInput").value = state.hostInput;
+      document.getElementById("remoteUserInput").value = state.username;
+      document.getElementById("fluidPolicySelect").value = state.qualityPolicy;
+      syncRoleUI();
+      selectSection(state.section);
+      refreshState();
+      setTimeout(() => maybeAutoCheckForUpdates(), 1500);
+    },
+    onMenuCheckForUpdates(info) {
+      if (info && info.openSettings) {
+        openUpdateSettingsModal(null);
+      } else {
+        checkForUpdatesManual(false);
+      }
+    },
+    onSelfUpdateProgress(res) {
+      if (!res) return;
+      const pct = Number(res.percent || 0);
+      document.getElementById("updateProgressFill").style.width = Math.max(4, Math.min(100, pct)) + "%";
+      document.getElementById("updateBannerSub").innerText = res.detail || "";
+      if (res.state === "error") {
+        state.updateRunning = false;
+        document.getElementById("updateBannerActions").classList.remove("hidden");
+        showNotice(res.detail || "자동 업데이트 중 오류가 발생했습니다.", true);
+      }
+    },
+    applyIncomingSharedSession(s, isInitial = false) {
+      if (!s || typeof s !== "object") return;
+      const ts = Number(s.updated_at || 0);
+      if (!isInitial) {
+        if (s.writer === "mac_app") return;
+        if (ts > 0 && ts <= state.lastSharedSessionTs) return;
+      }
+      if (ts > 0) state.lastSharedSessionTs = ts;
+      if (s.role && s.role !== state.role) {
+        state.role = s.role;
+        localStorage.setItem("hs.role", state.role);
+      }
+      if (s.host_url) {
+        state.resolvedHostUrl = s.host_url;
+        localStorage.setItem("hs.resolvedHostUrl", s.host_url);
+        if (!state.hostInput || s.host_input) {
+          state.hostInput = s.host_input || s.host_url;
+          localStorage.setItem("hs.hostInput", state.hostInput);
+          const ci = document.getElementById("remoteCodeInput");
+          if (ci && document.activeElement !== ci) ci.value = state.hostInput;
+        }
+      }
+      if (s.username) {
+        state.username = s.username;
+        localStorage.setItem("hs.username", s.username);
+        const ui = document.getElementById("remoteUserInput");
+        if (ui && document.activeElement !== ui) ui.value = s.username;
+      }
+      if (s.token !== undefined) {
+        state.token = s.token;
+        localStorage.setItem("hs.token", s.token);
+      }
+    },
+    applyIncomingPremiereLive(pl) {
+      if (!pl || typeof pl !== "object") return;
+      const fresh = Number(pl.updated_at || 0) > (Math.floor(Date.now() / 1000) - 15);
+      state.premiereLiveOnline = fresh;
+      updatePluginStatusUI(state.isPluginInstalled);
+      const tok = document.getElementById("livePremiereProjToken");
+      if (tok) {
+        tok.innerText = (fresh && pl.has_project && pl.active_project_path)
+          ? (pl.active_project_name + " · " + formatPath(pl.active_project_path))
+          : (fresh ? "Premiere Pro 실행 중 (열린 프로젝트 없음)" : "Premiere Pro 활성 프로젝트 대기 중");
+      }
+    },
+    onLocalSharedFiles(res) {
+      if (!res) return;
+      if (typeof res.fullDiskAccess === "boolean") {
+        state.hostFullDiskAccess = res.fullDiskAccess;
+        syncRoleUI();
+      }
+      if (res.sharedSession) this.applyIncomingSharedSession(res.sharedSession, false);
+      if (res.premiereLive) this.applyIncomingPremiereLive(res.premiereLive);
+    },
+    onPluginInstallDone(res) {
+      updatePluginStatusUI(Boolean(res.installed));
+      showNotice(res.ok ? "Premiere 컴패니언 확장과 백그라운드 서비스를 재설치했습니다." : (res.error || "설치 오류"), !res.ok);
+      refreshState();
+    },
+    onVolumePermissionStatus(res) {
+      if (res && typeof res.fullDiskAccess === "boolean") state.hostFullDiskAccess = res.fullDiskAccess;
+      syncRoleUI();
+    },
+    onToggleStatusBar(visible) {
+      document.getElementById("edgeStatusBar").classList.toggle("hidden", !visible);
+    },
+    onHttpResponse(res) {
+      const entry = res && _pendingHttpMap.get(res.reqId);
+      if (!entry) return;
+      clearTimeout(entry.timer);
+      _pendingHttpMap.delete(res.reqId);
+      if (!res.ok) return entry.reject(new Error(res.error || "네트워크 응답 없음"));
+      try {
+        const data = JSON.parse(res.bodyText || "{}");
+        data._httpStatus = res.status || 200;
+        entry.resolve(data);
+      } catch (err) {
+        entry.reject(new Error("응답 파싱 실패 (HTTP " + (res.status || 0) + ")"));
+      }
+    },
+    applyReviewMockState(cfg) {
+      state.reviewMockMode = true;
+      document.documentElement.setAttribute("data-theme", cfg.dark ? "dark" : "light");
+      state.homeDir = "/Users/admin";
+      state.role = cfg.role;
+      state.hostFullDiskAccess = false;
+      syncRoleUI();
+      updatePluginStatusUI(true);
+      document.getElementById("statusPremiereVer").innerText = "감지된 앱: Adobe Premiere Pro 2024";
+      setConnectionIndicators(true, cfg.role === "host" ? "호스트 Fluid 서버 실행 중" : "adminui-MacStudio · josheek");
+
+      renderHostAuthUI(
+        {
+          has_accounts: true,
+          public_tunnel: { status: "active", active: true, public_url: "https://studio-fluid.trycloudflare.com" },
+          tailscale: { status: "connected", installed: true, connected: true, ips: ["100.102.64.83"] },
+          pairing_codes: [
+            { label: "외부 원격 초고속 (Tailscale P2P)", kind: "tailscale", code: "HSB-MTAwLjEwMi42NC44MzoxOTc2NQ", url: "http://100.102.64.83:19765" },
+            { label: "외부 인터넷 (무설치 보안 터널)", kind: "public_https", code: "HSB-aHR0cHM6Ly9zdHVkaW8tZmx1aWQudHJ5Y2xvdWRmbGFyZS5jb20", url: "https://studio-fluid.trycloudflare.com" }
+          ]
+        },
+        [{ username: "josheek", role: "admin" }]
+      );
+
+      renderRemoteTailscaleUI({ status: "connected", installed: true, connected: true, ips: ["100.127.95.22"] });
+      document.getElementById("remoteCodeInput").value = "HSB-MTAwLjEwMi42NC44MzoxOTc2NQ";
+      document.getElementById("remoteUserInput").value = "josheek";
+
+      renderVirtualDriveUI({
+        mounted: true,
+        host_label: "adminui-MacStudio",
+        mount_point: "/Users/admin/Movies/HS_HostDrive/adminui-MacStudio",
+        exact_mirrors: ["/Volumes/NAS"],
+        cache: { disk_cache_bytes: 284500000, cache_hits: 142, network_gops: 38, network_bytes: 11240000 }
+      });
+
+      renderFluidTelemetryUI(
+        { quality_policy: "auto", active_tier: "high", active_streams: 2, ewma_encode_ms: 112 },
+        { last_host_tier: "high", last_encode_ms: 112 }
+      );
+      document.getElementById("livePremiereProjToken").innerText = "52회_일월.prproj · Volumes › NAS › 52회 › 52회_일월.prproj";
+
+      state.hostEnvCounts = { fonts: 167, mogrts: 77, luts: 12, presets: 6, plugins: 4 };
+      state.envDiffSummary = {
+        fonts: { host_total: 167, need_auto_migrate: 0 },
+        mogrts: { host_total: 77, need_auto_migrate: 0 },
+        luts: { host_total: 12, need_auto_migrate: 0 },
+        presets: { host_total: 6, need_auto_migrate: 2 },
+        plugins: { host_total: 4, need_auto_migrate: 0 }
+      };
+
+      document.getElementById("browserRootSelect").innerHTML = '<option>NAS</option><option>홈 (admin)</option>';
+      state.currentBrowsePath = "/Volumes/NAS/0.촬영본/261201_52회 ST/52회";
+      state.parentBrowsePath = "/Volumes/NAS/0.촬영본";
+      state.fsEntries = [
+        { name: "eng", path: "/a/1", kind: "dir", size_human: "" },
+        { name: "52회_일월.prproj", path: "/a/2", kind: "prproj", size_human: "2.7 MB" },
+        { name: "G003C001_2612017T_CONOG.mov", path: "/a/3", kind: "video", size_human: "175.4 GB" },
+        { name: "C015C001_261201Y6_CONOC.mov", path: "/a/4", kind: "video", size_human: "163.0 GB" },
+        { name: "52회_현장동시녹음_Master.wav", path: "/a/5", kind: "audio", size_human: "620.0 MB" }
+      ];
+      renderBrowserRows();
+      selectSection(cfg.section);
+    }
+  };
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.isComposing) return;
+    if (ev.key === "Escape") {
+      ["modalAddUser", "modalNewFolder", "modalUpdateSettings"].forEach((id) => {
+        if (!document.getElementById(id).classList.contains("hidden")) closeModal(id);
+      });
+    }
+  });
+
+  ["sidebarDragZone", "toolbarDragZone"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("mousedown", (ev) => {
+      if (ev.target.closest("button, input, select")) return;
+      postNative("windowDrag", {});
+    });
+  });
+
+  window.UI = {
+    selectSection,
+    switchRole,
+    clearNotice,
+    clearFieldError,
+    installPlugin,
+    submitInitialHostAccount,
+    submitAdditionalUser,
+    deleteUser,
+    copyCode,
+    togglePublicTunnel,
+    handleTailscaleAction,
+    requestVolumeAccess,
+    openFullDiskAccess,
+    discoverHosts,
+    chooseHost,
+    submitRemoteLogin,
+    logoutRemote,
+    toggleDriveMount,
+    openMountedDriveInFinder,
+    enableExactPathMirrors,
+    changeFluidPolicy,
+    clearDriveCache,
+    browseDir,
+    browseParent,
+    openHostPrprojDirectly,
+    openCurrentHostDirInFinder,
+    submitNewHostFolder,
+    toggleEnvCat,
+    compareEnv,
+    migrateEnv,
+    checkForUpdatesManual,
+    openUpdateSettingsModal,
+    saveUpdateSettings,
+    startSelfUpdate,
+    dismissUpdateBanner,
+    openModal,
+    closeModal
+  };
+
+  document.addEventListener("DOMContentLoaded", () => {
+    renderEnvCategoryRows();
+    postNative("uiReady", {});
+    setInterval(() => {
+      if (!state.reviewMockMode && !state.tunnelBusy) refreshState();
+    }, 4500);
+  });
+})();
+</script>
+</body>
+</html>

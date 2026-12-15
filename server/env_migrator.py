@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+HS Premiere Remote Bridge — 호스트 맥 ↔ 리모트 맥 환경 진단 및 자동 마이그레이션 엔진
+지원 항목:
+  1. fonts   : 사용자 설치 폰트(~/Library/Fonts) 및 공용 추가 폰트(/Library/Fonts) + .prproj 사용 폰트 추출
+  2. mogrt   : 모션 그래픽 템플릿 (.mogrt)
+  3. luts    : Lumetri 커스텀 색보정 LUT (.cube, .3dl, .look, .itx)
+  4. presets : 프리미어 이펙트 프리셋(.prfpset), 단축키(.kys), 레이아웃, Media Encoder 사용자 프리셋(.epr)
+  5. plugins : 서드파티 비디오/오디오 플러그인(MediaCore / VST3 / AudioUnit) 버전 비교 및 포터블 번들 마이그레이션
+"""
+
+import concurrent.futures
+import gzip
+import hashlib
+import json
+import os
+import plistlib
+import re
+import shutil
+import ssl
+import threading
+import time
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+
+def urlopen_with_macos_certs(req: urllib.request.Request, timeout: float = 30.0):
+    url_str = req.full_url if hasattr(req, "full_url") else str(req)
+    if url_str.lower().startswith("https://"):
+        cafile = "/etc/ssl/cert.pem"
+        ctx = ssl.create_default_context(cafile=cafile) if os.path.isfile(cafile) else ssl.create_default_context()
+        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+FONT_EXTENSIONS = {".ttf", ".otf", ".ttc", ".dfont"}
+LUT_EXTENSIONS = {".cube", ".3dl", ".look", ".itx", ".lut"}
+PLUGIN_BUNDLE_EXTENSIONS = {".plugin", ".bundle", ".prm", ".aex", ".vst3", ".component"}
+
+# 전용 라이선스 데몬·시스템 인스톨러가 필수여서 단순 번들 복사 대신 설치 안내를 띄워야 하는 상용 벤더 키워드
+INSTALLER_REQUIRED_PLUGIN_KEYWORDS = (
+    "red giant",
+    "maxon",
+    "magic bullet",
+    "universe",
+    "trapcode",
+    "boris",
+    "continuum",
+    "sapphire",
+    "mocha",
+    "neat video",
+    "fxfactory",
+    "filmconvert",
+    "dehancer",
+    "twixtor",
+    "revision",
+    "autokroma",
+    "braw",
+    "waves",
+    "izotope",
+    "rx ",
+    "fabfilter",
+)
+
+# macOS /Library/Fonts 내 기본 시스템 프리셋 폰트 제외 필터(사용자 추가 폰트만 깔끔하게 동기화)
+APPLE_DEFAULT_LIBRARY_FONTS = {
+    "arial unicode.ttf",
+}
+
+
+def compute_fast_fingerprint(file_path: Path) -> str:
+    """파일 크기 + 앞/뒤 64KB 샘플 기반 초고속 SHA-256 지문 계산 (수백 개 폰트/MOGRT를 0.2초 내 스캔)."""
+    st = file_path.stat()
+    size = st.st_size
+    h = hashlib.sha256()
+    h.update(f"{size}:".encode("utf-8"))
+    chunk_size = 65536
+    with file_path.open("rb") as f:
+        if size <= chunk_size * 2:
+            h.update(f.read())
+        else:
+            h.update(f.read(chunk_size))
+            f.seek(max(0, size - chunk_size))
+            h.update(f.read(chunk_size))
+    return h.hexdigest()[:24]
+
+
+def compute_bundle_fingerprint(bundle_path: Path) -> Tuple[str, int, Dict[str, str]]:
+    """macOS 플러그인 번들(.plugin, .bundle 등 디렉토리 구조)의 버전 메타데이터와 총 용량·지문 추출."""
+    info_meta: Dict[str, str] = {
+        "bundle_id": "",
+        "version": "",
+        "vendor": "",
+    }
+    plist_candidates = [
+        bundle_path / "Contents" / "Info.plist",
+        bundle_path / "Resources" / "Info.plist",
+    ]
+    for plist_file in plist_candidates:
+        if plist_file.is_file():
+            try:
+                with plist_file.open("rb") as pf:
+                    pdata = plistlib.load(pf)
+                info_meta["bundle_id"] = str(pdata.get("CFBundleIdentifier", "") or "")
+                info_meta["version"] = str(
+                    pdata.get("CFBundleShortVersionString")
+                    or pdata.get("CFBundleVersion")
+                    or ""
+                )
+                info_meta["vendor"] = str(
+                    pdata.get("NSHumanReadableCopyright")
+                    or pdata.get("CFBundleGetInfoString")
+                    or ""
+                )[:120]
+            except Exception:
+                pass
+            break
+
+    total_size = 0
+    file_count = 0
+    latest_mtime = 0.0
+    if bundle_path.is_file():
+        st = bundle_path.stat()
+        total_size = st.st_size
+        file_count = 1
+        latest_mtime = st.st_mtime
+    else:
+        for root, _, files in os.walk(bundle_path):
+            for fname in files:
+                fpath = Path(root) / fname
+                try:
+                    st = fpath.stat()
+                    total_size += st.st_size
+                    file_count += 1
+                    if st.st_mtime > latest_mtime:
+                        latest_mtime = st.st_mtime
+                except OSError:
+                    continue
+
+    raw_sig = f"{bundle_path.name}|{info_meta['bundle_id']}|{info_meta['version']}|{total_size}|{file_count}"
+    fp = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
+    return fp, total_size, info_meta
+
+
+def safe_is_dir(p: Path) -> bool:
+    """macOS TCC(문서/라이브러리 폴더 권한) 제한 환경에서도 PermissionError 없이 안전하게 디렉토리 여부 확인."""
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def detect_premiere_profile_dirs(home: Optional[Path] = None) -> List[Tuple[str, Path]]:
+    """~/Documents/Adobe/Premiere Pro/<버전>/Profile-<계정> 디렉토리를 최신 버전순으로 탐색."""
+    home_dir = home or Path.home()
+    base = home_dir / "Documents" / "Adobe" / "Premiere Pro"
+    results: List[Tuple[str, Path]] = []
+    if not safe_is_dir(base):
+        return results
+
+    try:
+        version_dirs = sorted(
+            [d for d in base.iterdir() if safe_is_dir(d) and re.match(r"^\d+\.\d+", d.name)],
+            key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)[:2]],
+            reverse=True,
+        )
+        for vdir in version_dirs:
+            profiles = sorted([p for p in vdir.iterdir() if safe_is_dir(p) and p.name.startswith("Profile-")])
+            for prof in profiles:
+                results.append((vdir.name, prof))
+    except OSError:
+        pass
+    return results
+
+
+def detect_ame_preset_dirs(home: Optional[Path] = None) -> List[Tuple[str, Path]]:
+    """~/Documents/Adobe/Adobe Media Encoder/<버전>/Presets 탐색."""
+    home_dir = home or Path.home()
+    base = home_dir / "Documents" / "Adobe" / "Adobe Media Encoder"
+    results: List[Tuple[str, Path]] = []
+    if not safe_is_dir(base):
+        return results
+
+    try:
+        version_dirs = sorted(
+            [d for d in base.iterdir() if safe_is_dir(d) and re.match(r"^\d+\.\d+", d.name)],
+            key=lambda p: [int(x) for x in re.findall(r"\d+", p.name)[:2]],
+            reverse=True,
+        )
+        for vdir in version_dirs:
+            preset_dir = vdir / "Presets"
+            if safe_is_dir(preset_dir):
+                results.append((vdir.name, preset_dir))
+    except OSError:
+        pass
+    return results
+
+
+def is_adobe_temp_cache_path(path_str: str) -> bool:
+    """Premiere Pro 임시 렌더 프리뷰(.PRV), 오디오 피크(.pek), 미디어 캐시(.cfa/.ims) 경로 여부 판별."""
+    if not path_str:
+        return False
+    cache_markers = (
+        "Adobe Premiere Pro Video Previews",
+        "Adobe Premiere Pro Audio Previews",
+        "Adobe Premiere Pro Preview Files",
+        "Adobe Premiere Pro Auto-Save",
+        ".PRV/",
+        "/Adobe/Common/Peak Files/",
+        "/Adobe/Common/Media Cache Files/",
+        "/Adobe/Common/Media Cache/",
+    )
+    if any(mk in path_str for mk in cache_markers):
+        return True
+    low = path_str.lower()
+    return low.endswith((".pek", ".cfa", ".ims"))
+
+
+def inspect_prproj_requirements(prproj_path: Path) -> Dict[str, Any]:
+    """
+    Premiere Pro 프로젝트(.prproj = gzipped XML)를 열어 실제로 사용된:
+      - 참조 미디어 파일 경로 목록
+      - 텍스트/그래픽에 사용된 폰트 이름 후보
+      - 타임라인에 적용된 비디오/오디오 이펙트 MatchName 목록
+    을 정밀 추출한다.
+    """
+    result: Dict[str, Any] = {
+        "project_path": str(prproj_path),
+        "referenced_files": [],
+        "used_fonts": [],
+        "used_effects": [],
+        "is_gzip_xml": False,
+    }
+    if not prproj_path.is_file():
+        return result
+
+    try:
+        with gzip.open(prproj_path, "rb") as gz:
+            raw_bytes = gz.read()
+        xml_text = raw_bytes.decode("utf-8", errors="ignore")
+        result["is_gzip_xml"] = True
+    except Exception:
+        try:
+            xml_text = prproj_path.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            return result
+
+    # 1. 미디어 경로 추출 (<FilePath>...</FilePath> 및 <ActualMediaFilePath>...) — 임시 프리뷰/피크 캐시 제외
+    file_paths: Set[str] = set()
+    for m in re.finditer(r"<(?:ActualMediaFilePath|FilePath)>([^<\r\n]+)</(?:ActualMediaFilePath|FilePath)>", xml_text):
+        p = m.group(1).strip("\r\n\t")
+        if p.startswith("/") and not p.startswith("//") and not is_adobe_temp_cache_path(p):
+            file_paths.add(p)
+
+    # 2. 폰트 이름 추출 (Premiere Text / Essential Graphics XML 태그 및 JSON 스타일 블록)
+    fonts: Set[str] = set()
+    for m in re.finditer(r"(?:<FontName>|\"fontEditValue\"\s*:\s*\"|\"fontName\"\s*:\s*\")([A-Za-z0-9가-힣_\- ]{2,64})(?:</FontName>|\")", xml_text):
+        fname = m.group(1).strip()
+        if fname and fname.lower() not in {"none", "default", "null", "true", "false"}:
+            fonts.add(fname)
+
+    # 3. 적용된 이펙트/트랜지션 MatchName 추출 (기본 내장 AE.ADBE 기본 모션/불투명도 외 서드파티 파악용)
+    effects: Set[str] = set()
+    builtin_prefixes = (
+        "AE.ADBE Motion",
+        "AE.ADBE Opacity",
+        "AE.ADBE Volume",
+        "AE.ADBE Channel Volume",
+        "AE.ADBE Panner",
+        "ADBE ",
+    )
+    for m in re.finditer(r"<MatchName>([^<]{3,100})</MatchName>", xml_text):
+        eff = m.group(1).strip()
+        if eff and not eff.startswith(builtin_prefixes):
+            effects.add(eff)
+
+    result["referenced_files"] = sorted(file_paths)
+    result["used_fonts"] = sorted(fonts)
+    result["used_effects"] = sorted(effects)
+    return result
+
+
+class EnvironmentMigrator:
+    """호스트 맥 환경 스캔, 리모트 맥 환경과의 비교(Diff), 자동 다운로드 및 안전한 설치 수행."""
+
+    def __init__(self, extra_mogrt_dirs: Optional[List[Path]] = None):
+        self.home = Path.home()
+        self.extra_mogrt_dirs = extra_mogrt_dirs or []
+
+    def _scan_regular_dir(
+        self,
+        base_dir: Path,
+        scope_tag: str,
+        allowed_exts: Optional[Set[str]] = None,
+        exclude_names_lower: Optional[Set[str]] = None,
+        recursive: bool = True,
+    ) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        if not safe_is_dir(base_dir):
+            return items
+
+        try:
+            iterator = list(base_dir.rglob("*")) if recursive else list(base_dir.iterdir())
+        except OSError:
+            return items
+
+        for fpath in iterator:
+            if not safe_is_file(fpath) or fpath.name.startswith("."):
+                continue
+            if exclude_names_lower and fpath.name.lower() in exclude_names_lower:
+                continue
+            if allowed_exts and fpath.suffix.lower() not in allowed_exts:
+                continue
+            try:
+                rel = fpath.relative_to(base_dir).as_posix()
+                st = fpath.stat()
+                items.append(
+                    {
+                        "key": f"{scope_tag}/{rel}",
+                        "rel_path": rel,
+                        "scope": scope_tag,
+                        "name": fpath.name,
+                        "abs_path": str(fpath),
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                        "fingerprint": compute_fast_fingerprint(fpath),
+                    }
+                )
+            except OSError:
+                continue
+        items.sort(key=lambda x: x["key"].lower())
+        return items
+
+    def scan_fonts(self) -> List[Dict[str, Any]]:
+        user_fonts = self._scan_regular_dir(
+            self.home / "Library" / "Fonts",
+            scope_tag="user_fonts",
+            allowed_exts=FONT_EXTENSIONS,
+        )
+        sys_fonts = self._scan_regular_dir(
+            Path("/Library/Fonts"),
+            scope_tag="system_fonts",
+            allowed_exts=FONT_EXTENSIONS,
+            exclude_names_lower=APPLE_DEFAULT_LIBRARY_FONTS,
+        )
+        # 파일명 기준 중복 제거(user_fonts 우선)
+        seen_names: Set[str] = {item["name"].lower() for item in user_fonts}
+        merged = list(user_fonts)
+        for s_item in sys_fonts:
+            if s_item["name"].lower() not in seen_names:
+                merged.append(s_item)
+                seen_names.add(s_item["name"].lower())
+        return merged
+
+    def scan_mogrts(self) -> List[Dict[str, Any]]:
+        user_mogrt = self._scan_regular_dir(
+            self.home / "Library" / "Application Support" / "Adobe" / "Common" / "Motion Graphics Templates",
+            scope_tag="user_mogrt",
+            allowed_exts={".mogrt"},
+        )
+        sys_mogrt = self._scan_regular_dir(
+            Path("/Library/Application Support/Adobe/Common/Motion Graphics Templates"),
+            scope_tag="system_mogrt",
+            allowed_exts={".mogrt"},
+        )
+        merged = list(user_mogrt)
+        seen = {x["rel_path"].lower() for x in merged}
+        for item in sys_mogrt:
+            if item["rel_path"].lower() not in seen:
+                merged.append(item)
+                seen.add(item["rel_path"].lower())
+
+        for idx, extra_dir in enumerate(self.extra_mogrt_dirs):
+            extra_items = self._scan_regular_dir(
+                extra_dir,
+                scope_tag=f"project_mogrt_{idx}",
+                allowed_exts={".mogrt"},
+            )
+            for item in extra_items:
+                if item["name"].lower() not in seen:
+                    merged.append(item)
+                    seen.add(item["name"].lower())
+        return merged
+
+    def scan_luts(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for sub in ("Technical", "Creative"):
+            user_dir = self.home / "Library" / "Application Support" / "Adobe" / "Common" / "LUTs" / sub
+            sys_dir = Path("/Library/Application Support/Adobe/Common/LUTs") / sub
+            u_items = self._scan_regular_dir(user_dir, scope_tag=f"user_lut_{sub.lower()}", allowed_exts=LUT_EXTENSIONS)
+            s_items = self._scan_regular_dir(sys_dir, scope_tag=f"system_lut_{sub.lower()}", allowed_exts=LUT_EXTENSIONS)
+            seen = {x["rel_path"].lower() for x in u_items}
+            items.extend(u_items)
+            for si in s_items:
+                if si["rel_path"].lower() not in seen:
+                    items.append(si)
+                    seen.add(si["rel_path"].lower())
+        return items
+
+    def scan_presets(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        profiles = detect_premiere_profile_dirs(self.home)
+        if profiles:
+            # 가장 최신 Premiere Pro 프로필 기준 스캔
+            ver, prof_dir = profiles[0]
+            # 1) 이펙트 프리셋 (.prfpset)
+            effect_preset = prof_dir / "Effect Presets and Custom Items.prfpset"
+            if effect_preset.is_file():
+                st = effect_preset.stat()
+                items.append(
+                    {
+                        "key": "premiere_profile/Effect Presets and Custom Items.prfpset",
+                        "rel_path": "Effect Presets and Custom Items.prfpset",
+                        "scope": "premiere_profile",
+                        "premiere_version": ver,
+                        "name": effect_preset.name,
+                        "label": f"이펙트 프리셋 ({ver})",
+                        "abs_path": str(effect_preset),
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                        "fingerprint": compute_fast_fingerprint(effect_preset),
+                    }
+                )
+            # 2) 커스텀 키보드 단축키 (Mac/*.kys)
+            mac_kys_dir = prof_dir / "Mac"
+            for kys_item in self._scan_regular_dir(mac_kys_dir, scope_tag="premiere_shortcuts", allowed_exts={".kys"}):
+                kys_item["premiere_version"] = ver
+                kys_item["label"] = f"단축키 세팅: {kys_item['name']} ({ver})"
+                items.append(kys_item)
+
+            # 3) 사용자 작업 영역 레이아웃 (Layouts/*.xml)
+            layouts_dir = prof_dir / "Layouts"
+            for lay_item in self._scan_regular_dir(
+                layouts_dir, scope_tag="premiere_layouts", allowed_exts={".xml"}, recursive=False
+            ):
+                if lay_item["name"].lower() == "userworkspace.xml" or "workspace" in lay_item["name"].lower():
+                    lay_item["premiere_version"] = ver
+                    lay_item["label"] = f"작업 영역 레이아웃: {lay_item['name']}"
+                    items.append(lay_item)
+
+        # 4) Adobe Media Encoder 사용자 내보내기 프리셋 (.epr)
+        ame_dirs = detect_ame_preset_dirs(self.home)
+        if ame_dirs:
+            ame_ver, ame_preset_dir = ame_dirs[0]
+            for epr_item in self._scan_regular_dir(ame_preset_dir, scope_tag="ame_presets", allowed_exts={".epr"}):
+                epr_item["ame_version"] = ame_ver
+                epr_item["label"] = f"내보내기 프리셋: {epr_item['name']}"
+                items.append(epr_item)
+
+        return items
+
+    def scan_plugins(self) -> List[Dict[str, Any]]:
+        plugin_roots = [
+            ("user_mediacore", self.home / "Library" / "Application Support" / "Adobe" / "Common" / "Plug-ins" / "7.0" / "MediaCore"),
+            ("system_mediacore", Path("/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore")),
+            ("user_vst3", self.home / "Library" / "Audio" / "Plug-Ins" / "VST3"),
+            ("user_audiounit", self.home / "Library" / "Audio" / "Plug-Ins" / "Components"),
+        ]
+        items: List[Dict[str, Any]] = []
+        for scope, root_dir in plugin_roots:
+            if not safe_is_dir(root_dir):
+                continue
+            for root, dirs, files in os.walk(root_dir, onerror=lambda _e: None):
+                root_path = Path(root)
+                matched_bundles: List[Path] = []
+                for d in list(dirs):
+                    dpath = root_path / d
+                    if dpath.suffix.lower() in PLUGIN_BUNDLE_EXTENSIONS:
+                        matched_bundles.append(dpath)
+                        dirs.remove(d)  # 번들 내부로 더 내려가지 않음
+                for f in files:
+                    fpath = root_path / f
+                    if fpath.suffix.lower() in PLUGIN_BUNDLE_EXTENSIONS:
+                        matched_bundles.append(fpath)
+
+                for bpath in matched_bundles:
+                    try:
+                        rel = bpath.relative_to(root_dir).as_posix()
+                        fp, total_size, meta = compute_bundle_fingerprint(bpath)
+                        combined_text = f"{bpath.name} {rel} {meta['bundle_id']} {meta['vendor']}".lower()
+                        requires_installer = any(k in combined_text for k in INSTALLER_REQUIRED_PLUGIN_KEYWORDS)
+                        # 150MB 이하이고 전용 라이선스 데몬 키워드가 없으면 포터블 자동 전송 허용
+                        portable_migratable = (not requires_installer) and (total_size <= 150 * 1024 * 1024)
+                        items.append(
+                            {
+                                "key": f"{scope}/{rel}",
+                                "rel_path": rel,
+                                "scope": scope,
+                                "name": bpath.name,
+                                "abs_path": str(bpath),
+                                "is_bundle_dir": bpath.is_dir(),
+                                "size": total_size,
+                                "fingerprint": fp,
+                                "bundle_id": meta["bundle_id"],
+                                "version": meta["version"],
+                                "vendor": meta["vendor"],
+                                "requires_installer": requires_installer,
+                                "portable_migratable": portable_migratable,
+                            }
+                        )
+                    except OSError:
+                        continue
+        items.sort(key=lambda x: x["name"].lower())
+        return items
+
+    def build_full_manifest(self, active_prproj: Optional[Path] = None) -> Dict[str, Any]:
+        """호스트 또는 로컬 맥의 5대 프리미어 작업 환경 전체 매니페스트 생성."""
+        fonts = self.scan_fonts()
+        mogrts = self.scan_mogrts()
+        luts = self.scan_luts()
+        presets = self.scan_presets()
+        plugins = self.scan_plugins()
+
+        project_req = inspect_prproj_requirements(active_prproj) if active_prproj else None
+
+        return {
+            "generated_at": int(time.time()),
+            "hostname": os.uname().nodename,
+            "user": self.home.name,
+            "premiere_2024_installed": Path("/Applications/Adobe Premiere Pro 2024").exists(),
+            "ame_2024_installed": Path("/Applications/Adobe Media Encoder 2024").exists(),
+            "counts": {
+                "fonts": len(fonts),
+                "mogrts": len(mogrts),
+                "luts": len(luts),
+                "presets": len(presets),
+                "plugins": len(plugins),
+            },
+            "categories": {
+                "fonts": fonts,
+                "mogrts": mogrts,
+                "luts": luts,
+                "presets": presets,
+                "plugins": plugins,
+            },
+            "project_requirements": project_req,
+        }
+
+    def compare_with_host(self, host_manifest: Dict[str, Any]) -> Dict[str, Any]:
+        """호스트 매니페스트와 현재 리모트 맥의 로컬 환경을 1:1 비교해 누락/버전차이/동기화 대상을 산출."""
+        local_manifest = self.build_full_manifest()
+        host_cats = host_manifest.get("categories", {})
+        local_cats = local_manifest.get("categories", {})
+        proj_req = host_manifest.get("project_requirements") or {}
+        used_fonts_lower = {f.lower().replace(" ", "") for f in proj_req.get("used_fonts", [])}
+
+        report: Dict[str, Any] = {
+            "host_hostname": host_manifest.get("hostname", "Host Mac"),
+            "local_hostname": local_manifest.get("hostname", "Remote Mac"),
+            "compared_at": int(time.time()),
+            "summary": {},
+            "diff": {
+                "fonts": [],
+                "mogrts": [],
+                "luts": [],
+                "presets": [],
+                "plugins": [],
+            },
+        }
+
+        # 1) Fonts 비교 (파일명 대소문자 무시 기준 매칭)
+        local_font_map = {x["name"].lower(): x for x in local_cats.get("fonts", [])}
+        for h_font in host_cats.get("fonts", []):
+            lname = h_font["name"].lower()
+            stem_norm = Path(h_font["name"]).stem.lower().replace(" ", "").replace("-", "")
+            is_project_required = any(
+                (uf in stem_norm or stem_norm in uf) for uf in used_fonts_lower if len(uf) >= 3
+            )
+            l_font = local_font_map.get(lname)
+            if l_font is None:
+                report["diff"]["fonts"].append(
+                    {
+                        **h_font,
+                        "status": "missing",
+                        "project_required": is_project_required,
+                        "action": "auto_install",
+                    }
+                )
+            elif l_font["fingerprint"] != h_font["fingerprint"]:
+                report["diff"]["fonts"].append(
+                    {
+                        **h_font,
+                        "status": "outdated",
+                        "project_required": is_project_required,
+                        "action": "auto_update",
+                    }
+                )
+
+        # 2) MOGRT 비교
+        local_mogrt_map = {x["name"].lower(): x for x in local_cats.get("mogrts", [])}
+        for h_item in host_cats.get("mogrts", []):
+            l_item = local_mogrt_map.get(h_item["name"].lower())
+            if l_item is None or l_item["fingerprint"] != h_item["fingerprint"]:
+                report["diff"]["mogrts"].append(
+                    {
+                        **h_item,
+                        "status": "missing" if l_item is None else "outdated",
+                        "action": "auto_install",
+                    }
+                )
+
+        # 3) LUTs 비교 (Technical / Creative 구분 유지)
+        local_lut_map = {
+            f"{ 'technical' if 'technical' in x['scope'] else 'creative' }/{x['rel_path'].lower()}": x
+            for x in local_cats.get("luts", [])
+        }
+        for h_item in host_cats.get("luts", []):
+            bucket = "technical" if "technical" in h_item["scope"] else "creative"
+            l_item = local_lut_map.get(f"{bucket}/{h_item['rel_path'].lower()}")
+            if l_item is None or l_item["fingerprint"] != h_item["fingerprint"]:
+                report["diff"]["luts"].append(
+                    {
+                        **h_item,
+                        "lut_bucket": bucket,
+                        "status": "missing" if l_item is None else "outdated",
+                        "action": "auto_install",
+                    }
+                )
+
+        # 4) Presets (이펙트 프리셋, 단축키, 레이아웃, AME 프리셋)
+        local_preset_map = {f"{x['scope']}/{x['rel_path'].lower()}": x for x in local_cats.get("presets", [])}
+        for h_item in host_cats.get("presets", []):
+            l_item = local_preset_map.get(f"{h_item['scope']}/{h_item['rel_path'].lower()}")
+            if l_item is None or l_item["fingerprint"] != h_item["fingerprint"]:
+                report["diff"]["presets"].append(
+                    {
+                        **h_item,
+                        "status": "missing" if l_item is None else "different",
+                        "action": "auto_install_with_backup",
+                    }
+                )
+
+        # 5) 서드파티 플러그인 비교
+        local_plugin_map = {x["name"].lower(): x for x in local_cats.get("plugins", [])}
+        for h_plug in host_cats.get("plugins", []):
+            l_plug = local_plugin_map.get(h_plug["name"].lower())
+            if l_plug is None:
+                report["diff"]["plugins"].append(
+                    {
+                        **h_plug,
+                        "status": "missing",
+                        "action": "auto_bundle_copy" if h_plug.get("portable_migratable") else "manual_installer_required",
+                    }
+                )
+            elif h_plug.get("version") and l_plug.get("version") and h_plug["version"] != l_plug["version"]:
+                report["diff"]["plugins"].append(
+                    {
+                        **h_plug,
+                        "local_version": l_plug.get("version"),
+                        "status": "version_mismatch",
+                        "action": "auto_bundle_copy" if h_plug.get("portable_migratable") else "manual_update_required",
+                    }
+                )
+
+        for cat in ("fonts", "mogrts", "luts", "presets", "plugins"):
+            total_host = len(host_cats.get(cat, []))
+            diff_items = report["diff"][cat]
+            manual_cnt = sum(1 for d in diff_items if "manual" in d.get("action", ""))
+            auto_cnt = len(diff_items) - manual_cnt
+            report["summary"][cat] = {
+                "host_total": total_host,
+                "synced_count": max(0, total_host - len(diff_items)),
+                "need_auto_migrate": auto_cnt,
+                "need_manual_action": manual_cnt,
+            }
+
+        return report
+
+    def resolve_local_install_target(self, category: str, item: Dict[str, Any]) -> Optional[Path]:
+        """리모트 맥에서 관리자 권한(sudo) 없이도 Premiere Pro가 100% 즉시 인식하는 사용자 영역 설치 경로 매핑."""
+        rel_path = item["rel_path"].lstrip("/")
+        if ".." in Path(rel_path).parts:
+            return None
+
+        if category == "fonts":
+            return self.home / "Library" / "Fonts" / Path(rel_path).name
+
+        if category == "mogrts":
+            return (
+                self.home
+                / "Library"
+                / "Application Support"
+                / "Adobe"
+                / "Common"
+                / "Motion Graphics Templates"
+                / rel_path
+            )
+
+        if category == "luts":
+            sub = "Technical" if "technical" in item.get("scope", "").lower() else "Creative"
+            return (
+                self.home
+                / "Library"
+                / "Application Support"
+                / "Adobe"
+                / "Common"
+                / "LUTs"
+                / sub
+                / rel_path
+            )
+
+        if category == "presets":
+            scope = item.get("scope", "")
+            if scope in {"premiere_profile", "premiere_shortcuts", "premiere_layouts"}:
+                profiles = detect_premiere_profile_dirs(self.home)
+                if profiles:
+                    _, target_prof = profiles[0]
+                else:
+                    ver = item.get("premiere_version", "24.0")
+                    target_prof = (
+                        self.home / "Documents" / "Adobe" / "Premiere Pro" / ver / f"Profile-{self.home.name}"
+                    )
+                if scope == "premiere_profile":
+                    return target_prof / rel_path
+                if scope == "premiere_shortcuts":
+                    return target_prof / "Mac" / rel_path
+                if scope == "premiere_layouts":
+                    return target_prof / "Layouts" / rel_path
+            elif scope == "ame_presets":
+                ame_dirs = detect_ame_preset_dirs(self.home)
+                if ame_dirs:
+                    _, ame_dir = ame_dirs[0]
+                else:
+                    ver = item.get("ame_version", "24.0")
+                    ame_dir = self.home / "Documents" / "Adobe" / "Adobe Media Encoder" / ver / "Presets"
+                return ame_dir / rel_path
+
+        if category == "plugins":
+            scope = item.get("scope", "")
+            if "vst3" in scope:
+                return self.home / "Library" / "Audio" / "Plug-Ins" / "VST3" / rel_path
+            if "audiounit" in scope:
+                return self.home / "Library" / "Audio" / "Plug-Ins" / "Components" / rel_path
+            # MediaCore 플러그인: 시스템 폴더 쓰기 권한이 있으면 시스템 MediaCore, 없으면 사용자 MediaCore로 안전 설치
+            sys_mc = Path("/Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore")
+            if os.access(sys_mc, os.W_OK):
+                return sys_mc / rel_path
+            return (
+                self.home
+                / "Library"
+                / "Application Support"
+                / "Adobe"
+                / "Common"
+                / "Plug-ins"
+                / "7.0"
+                / "MediaCore"
+                / rel_path
+            )
+
+        return None
+
+    def migrate_from_host(
+        self,
+        host_url: str,
+        token: str = "",
+        selected_categories: Optional[List[str]] = None,
+        progress_cb: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """호스트 서버에서 누락된 환경 파일들을 일괄 스트리밍 다운로드하여 리모트 맥에 자동 설치."""
+        base_url = host_url.rstrip("/")
+        headers = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/605.1.15 HSPremiereBridge/2.1.3"}
+        if token:
+            headers["X-Bridge-Token"] = token
+
+        if progress_cb:
+            progress_cb(1, 100, "호스트 환경 목록 조회 및 변경 항목 분석 중...")
+
+        req = urllib.request.Request(f"{base_url}/api/env/manifest", headers=headers)
+        with urlopen_with_macos_certs(req, timeout=20) as resp:
+            host_manifest = json.loads(resp.read().decode("utf-8"))
+
+        diff_report = self.compare_with_host(host_manifest)
+        cats = selected_categories or ["fonts", "mogrts", "luts", "presets", "plugins"]
+
+        tasks: List[Tuple[str, Dict[str, Any]]] = []
+        manual_warnings: List[Dict[str, Any]] = []
+        for cat in cats:
+            for item in diff_report["diff"].get(cat, []):
+                if "manual" in item.get("action", ""):
+                    manual_warnings.append(
+                        {
+                            "category": cat,
+                            "name": item["name"],
+                            "version": item.get("version", ""),
+                            "reason": "상용 인스톨러/라이선스 인증이 필요한 플러그인입니다. 리모트 맥에 동일 버전을 설치해 주세요.",
+                        }
+                    )
+                else:
+                    tasks.append((cat, item))
+
+        installed: List[Dict[str, Any]] = []
+        failed: List[Dict[str, Any]] = []
+        backup_stamp = time.strftime("%Y%m%d_%H%M%S")
+        res_lock = threading.Lock()
+        done_counter = [0]
+        total = len(tasks)
+
+        def _install_one(cat: str, item: Dict[str, Any]) -> None:
+            target_path = self.resolve_local_install_target(cat, item)
+            if target_path is None:
+                with res_lock:
+                    done_counter[0] += 1
+                    failed.append({"category": cat, "name": item["name"], "error": "유효하지 않은 대상 경로"})
+                return
+
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                tmp_file: Optional[Path] = None
+                try:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    if cat == "presets" and target_path.exists() and attempt == 0:
+                        bak_dir = target_path.parent / "_RemoteBridge_Backups"
+                        bak_dir.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(target_path, bak_dir / f"{target_path.name}.{backup_stamp}.bak")
+
+                    q = urllib.parse.urlencode({"category": cat, "key": item["key"]})
+                    dl_req = urllib.request.Request(f"{base_url}/api/env/download?{q}", headers=headers)
+                    with urlopen_with_macos_certs(dl_req, timeout=120) as dl_resp:
+                        is_zip_bundle = dl_resp.headers.get("X-Bundle-Archive") == "zip"
+                        tmp_file = (
+                            target_path.parent
+                            / f".tmp_{target_path.name}_{os.getpid()}_{threading.get_ident()}"
+                        )
+                        with tmp_file.open("wb") as out_f:
+                            shutil.copyfileobj(dl_resp, out_f, length=262144)
+
+                    if is_zip_bundle:
+                        if target_path.exists():
+                            if target_path.is_dir():
+                                shutil.rmtree(target_path)
+                            else:
+                                target_path.unlink()
+                        with zipfile.ZipFile(tmp_file, "r") as zf:
+                            zf.extractall(target_path)
+                        tmp_file.unlink(missing_ok=True)
+                    else:
+                        tmp_file.replace(target_path)
+
+                    with res_lock:
+                        done_counter[0] += 1
+                        cur_n = done_counter[0]
+                        installed.append(
+                            {
+                                "category": cat,
+                                "name": item["name"],
+                                "installed_to": str(target_path),
+                            }
+                        )
+                    if progress_cb:
+                        progress_cb(cur_n, total, f"동기화 중 ({cur_n}/{total}): {item['name']}")
+                    return
+                except Exception as exc:
+                    last_err = exc
+                    if tmp_file is not None:
+                        try:
+                            tmp_file.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    time.sleep(0.35 * (attempt + 1))
+
+            with res_lock:
+                done_counter[0] += 1
+                cur_n = done_counter[0]
+                failed.append({"category": cat, "name": item["name"], "error": str(last_err)})
+            if progress_cb:
+                progress_cb(cur_n, total, f"건너뜀 ({cur_n}/{total}): {item['name']}")
+
+        if total > 0:
+            if progress_cb:
+                progress_cb(0, total, f"총 {total}개 누락·변경 항목 병렬 동기화 시작...")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+                futures = [pool.submit(_install_one, cat, item) for cat, item in tasks]
+                concurrent.futures.wait(futures)
+        else:
+            if progress_cb:
+                progress_cb(1, 1, "선택한 모든 항목이 이미 호스트와 일치합니다.")
+
+        by_cat: Dict[str, int] = {}
+        for inst in installed:
+            ck = inst.get("category", "")
+            by_cat[ck] = by_cat.get(ck, 0) + 1
+
+        return {
+            "ok": len(failed) == 0,
+            "total_target_count": total,
+            "installed_count": len(installed),
+            "installed_by_category": by_cat,
+            "failed_count": len(failed),
+            "manual_warning_count": len(manual_warnings),
+            "installed": installed,
+            "failed": failed,
+            "manual_warnings": manual_warnings,
+            "diff_summary_before": diff_report["summary"],
+        }
+
+
+def pack_bundle_to_temp_zip(bundle_dir: Path, scratch_dir: Path) -> Path:
+    """플러그인 번들 디렉토리를 스트리밍 전송하기 위해 임시 ZIP 파일로 패키징."""
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = scratch_dir / f"bundle_{hashlib.md5(str(bundle_dir).encode()).hexdigest()[:10]}.zip"
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for root, _, files in os.walk(bundle_dir):
+            for fname in files:
+                fpath = Path(root) / fname
+                rel = fpath.relative_to(bundle_dir).as_posix()
+                zf.write(fpath, arcname=rel)
+    return zip_path
