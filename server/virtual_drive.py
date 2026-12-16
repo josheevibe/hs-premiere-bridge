@@ -39,6 +39,7 @@ import threading
 import time
 import unicodedata
 import urllib.parse
+import xml.sax.saxutils as saxutils
 import zlib
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, List, Optional, Set, Tuple
@@ -54,6 +55,7 @@ from fluid_stream_server import (
     STREAMABLE_EXTENSIONS,
     unpack_and_pad_gop_packet,
 )
+from peak_cache_bridge import PEAK_CAPABLE_EXTENSIONS, RemotePeakLinker, VIRTUAL_PEK_NAME_RE
 
 # ==================== ONC-RPC / MOUNTv3 / NFSv3 프로토콜 상수 ====================
 
@@ -421,6 +423,31 @@ def pad_prproj_bytes_to_target_size(data: bytes, target_size: int) -> bytes:
     if len(data) < target_size:
         return data + (b" " * (target_size - len(data)))
     return data
+
+
+def extract_prproj_media_host_paths(raw_bytes: bytes) -> List[str]:
+    """열려는 .prproj 내부에서 참조하는 모든 오디오·영상 호스트 절대 경로(/Volumes/..., /Users/...)를 추출한다."""
+    is_gz = raw_bytes[:2] == b"\x1f\x8b"
+    try:
+        xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
+        xml_text = xml_bytes.decode("utf-8", errors="surrogateescape")
+    except Exception:
+        return []
+    found: List[str] = []
+    seen: Set[str] = set()
+    for m in re.finditer(r"<(?:ActualMediaFilePath|FilePath)>([^<\r\n]+)</(?:ActualMediaFilePath|FilePath)>", xml_text):
+        val = saxutils.unescape(m.group(1).strip())
+        if not val or is_temp_adobe_cache(val):
+            continue
+        if val.startswith("/Volumes/") or val.startswith("/Users/"):
+            norm_v = unicodedata.normalize("NFC", val)
+            if norm_v in seen:
+                continue
+            if Path(norm_v).suffix.lower() not in PEAK_CAPABLE_EXTENSIONS:
+                continue
+            seen.add(norm_v)
+            found.append(norm_v)
+    return found
 
 
 def translate_prproj_bytes_on_read(
@@ -1060,6 +1087,104 @@ class RemoteFluidCache:
                             self._safe_prefetch_raw_block, host_url, token, host_path, sig, orig_size, nb
                         )
 
+        return bytes(out)
+
+    def _fetch_single_peak_block(
+        self,
+        host_url: str,
+        token: str,
+        pek_id: str,
+        target_cs: str,
+        total_size: int,
+        b_idx: int,
+    ) -> bytes:
+        cs_tag = hashlib.sha1(target_cs.encode("ascii", errors="ignore")).hexdigest()[:12]
+        pkey = f"pek_{pek_id}_{cs_tag}_{b_idx:05d}"
+        b_start = b_idx * RAW_BLOCK_SIZE
+        b_end = min(total_size - 1, b_start + RAW_BLOCK_SIZE - 1)
+        exp_len = b_end - b_start + 1
+
+        with self.lock:
+            hit = self.ram_blocks.get(pkey)
+            if hit is not None and len(hit) == exp_len:
+                self.ram_blocks.move_to_end(pkey)
+                self.cache_hits += 1
+                return hit
+
+        dfile = self._disk_item_path(pkey, "pek")
+        if dfile.is_file():
+            try:
+                d_raw = dfile.read_bytes()
+                if len(d_raw) == exp_len:
+                    with self.lock:
+                        self.ram_blocks[pkey] = d_raw
+                        while len(self.ram_blocks) > 192:
+                            self.ram_blocks.popitem(last=False)
+                        self.cache_hits += 1
+                    return d_raw
+            except OSError:
+                pass
+
+        def _download_pek_blk() -> bytes:
+            if dfile.is_file():
+                try:
+                    d_raw2 = dfile.read_bytes()
+                    if len(d_raw2) == exp_len:
+                        return d_raw2
+                except OSError:
+                    pass
+            q = urllib.parse.urlencode({"id": pek_id, "cs": target_cs, "z": "1"})
+            extra = {"Range": f"bytes={b_start}-{b_end}"}
+            _, resp_hdrs, net_payload = self.http_pool.request(
+                host_url,
+                f"/api/fluid/peak-stream?{q}",
+                token=token,
+                extra_headers=extra,
+                timeout=30.0,
+            )
+            wire_len = len(net_payload)
+            if resp_hdrs.get("x-bridge-codec") == "zlib":
+                blk_data = zlib.decompress(net_payload)
+            else:
+                blk_data = net_payload
+            tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_bytes(blk_data)
+                tmp.replace(dfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+            with self.lock:
+                self.network_bytes += wire_len
+                self.ram_blocks[pkey] = blk_data
+                while len(self.ram_blocks) > 192:
+                    self.ram_blocks.popitem(last=False)
+            return blk_data
+
+        return self.sf.do(f"pekblk:{pkey}", _download_pek_blk)
+
+    def read_virtual_peak(
+        self,
+        host_url: str,
+        token: str,
+        pek_id: str,
+        target_cs: str,
+        total_size: int,
+        offset: int,
+        count: int,
+    ) -> bytes:
+        if offset >= total_size or count <= 0:
+            return b""
+        end_off = min(total_size, offset + count)
+        first_blk = offset // RAW_BLOCK_SIZE
+        last_blk = (end_off - 1) // RAW_BLOCK_SIZE
+        out = bytearray()
+        for b_idx in range(first_blk, last_blk + 1):
+            b_start = b_idx * RAW_BLOCK_SIZE
+            blk_data = self._fetch_single_peak_block(host_url, token, pek_id, target_cs, total_size, b_idx)
+            s_in = max(0, offset - b_start)
+            e_in = min(len(blk_data), end_off - b_start)
+            if e_in > s_in:
+                out.extend(blk_data[s_in:e_in])
         return bytes(out)
 
     def _fetch_single_aux_block(
@@ -1811,11 +1936,14 @@ class HostBidirectionalFS:
         self.ephemeral_bytes: Dict[bytes, bytearray] = {}
         self.neg_dot_cache: Dict[str, float] = {}
         self.prproj_read_cache: "collections.OrderedDict[str, Tuple[int, int, bytes]]" = collections.OrderedDict()
+        self.peak_linker = RemotePeakLinker()
+        self._bg_peak_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="bg_pek_link")
 
         now = int(time.time())
         self.root_node = self._register_node("/", "", True, 4096, 4096, now, size_resolved=True)
         self._register_node("/Volumes", "", True, 4096, 4096, now, size_resolved=True)
         self._register_node("/Users", "", True, 4096, 4096, now, size_resolved=True)
+        self.peaks_dir_node = self._register_node("/.hs_peaks", "", True, 4096, 4096, now, size_resolved=True, is_synthetic_ro=True)
         for sname in SYNTHETIC_INDEX_BLOCKERS:
             self._register_node(f"/{sname}", "", False, 0, 0, now, size_resolved=True, is_synthetic_ro=True)
 
@@ -1827,6 +1955,7 @@ class HostBidirectionalFS:
             self.ephemeral_apple_double.clear()
             self.ephemeral_bytes.clear()
             self._roots_cache = None
+        self.peak_linker.reset()
 
     def _make_fh_and_id(self, vpath: str) -> Tuple[bytes, int]:
         if vpath == "/":
@@ -1869,10 +1998,31 @@ class HostBidirectionalFS:
                     node.virtual_size = node.orig_size
                     node.is_fluid_candidate = False
                     node.size_resolved = True
+            self._materialize_node_peak(node)
             return
 
         with self.lock:
             node.size_resolved = True
+        self._materialize_node_peak(node)
+
+    def _materialize_node_peak(self, node: VirtualNode) -> None:
+        if node.is_dir or not node.size_resolved or node.is_ephemeral or node.is_synthetic_ro or not node.host_path:
+            return
+        try:
+            mp = self.get_mount_point_fn()
+            cname = node.vpath.rsplit("/", 1)[-1]
+            self.peak_linker.materialize_for_resolved_node(
+                host_path=node.host_path,
+                filename=cname,
+                resolved_virtual_size=node.virtual_size,
+                mtime=node.mtime,
+                is_fluid_jit=node.is_fluid_candidate,
+                mount_point=mp,
+                mirrored_volumes=detect_active_volume_mirrors_for_mount(mp),
+                orig_size=node.orig_size,
+            )
+        except Exception:
+            pass
 
     def _register_node(
         self,
@@ -1962,6 +2112,45 @@ class HostBidirectionalFS:
         )
         return json.loads(raw.decode("utf-8"))
 
+    def _sync_host_peaks_for_paths(self, host_paths: List[str], timeout: float = 20.0) -> int:
+        """
+        호스트 맥에 이미 생성된 피크파일(.pek) 메타데이터를 조회해 리모트 로컬 Premiere Media Cache(.mcdb)에 즉시 매핑한다.
+        원본 .pek 본문(수백 MB)은 미리 다운로드하지 않고 /.hs_peaks 가상 노드를 통해 파형 표시 시점에만 온디맨드 스트리밍한다.
+        """
+        if not host_paths:
+            return 0
+        try:
+            mp = self.get_mount_point_fn()
+            unlinked = self.peak_linker.filter_unlinked_paths(mp, host_paths)
+            if not unlinked:
+                return 0
+            mirrored = detect_active_volume_mirrors_for_mount(mp)
+            total_applied = 0
+            # 대량 경로는 300개 단위 배치로 분할 요청
+            for idx in range(0, len(unlinked), 300):
+                batch = unlinked[idx : idx + 300]
+                res = self._host_json(
+                    "/api/fluid/peak-index",
+                    method="POST",
+                    body=json.dumps({"paths": batch}).encode("utf-8"),
+                    timeout=timeout,
+                )
+                entries = res.get("entries") or []
+                if entries:
+                    total_applied += self.peak_linker.apply_peak_index_entries(entries, mp, mirrored)
+            # 이미 가상 트리에 크기 확정(size_resolved=True)된 노드가 있다면 즉시 .mcdb 를 생성해 커널 캐시 히트 시에도 누락 0건 보장
+            with self.lock:
+                existing_nodes = [
+                    nd
+                    for nd in self.vpath_to_node.values()
+                    if not nd.is_dir and nd.size_resolved and nd.host_path and self.peak_linker.has_deferred(nd.host_path)
+                ]
+            for nd in existing_nodes:
+                self._materialize_node_peak(nd)
+            return total_applied
+        except Exception:
+            return 0
+
     def _load_translated_prproj(
         self, host_path: str, orig_size: int, mtime: int, target_virtual_size: int = 0
     ) -> bytes:
@@ -1980,6 +2169,10 @@ class HostBidirectionalFS:
             host_url, token = self.get_conn_fn()
             q = urllib.parse.urlencode({"path": host_path})
             _, _, raw = self.http_pool.request(host_url, f"/api/fs/stream?{q}", token=token, timeout=25.0)
+            # Premiere Pro가 .prproj 읽기를 마치고 미디어를 열기 직전에 호스트 피크파일 인덱스(.mcdb)를 선행 연결!
+            media_paths = extract_prproj_media_host_paths(raw)
+            if media_paths:
+                self._sync_host_peaks_for_paths(media_paths, timeout=22.0)
             mp = self.get_mount_point_fn()
             translated = translate_prproj_bytes_on_read(
                 raw,
@@ -2053,6 +2246,8 @@ class HostBidirectionalFS:
                     self._register_node("/Volumes", "", True, 4096, 4096, ts_int, size_resolved=True),
                     self._register_node("/Users", "", True, 4096, 4096, ts_int, size_resolved=True),
                 ]
+            elif vp == "/.hs_peaks":
+                return []
             elif vp == "/Users":
                 roots = self._get_roots_info()
                 h_user = roots.get("host_user") or "admin"
@@ -2076,6 +2271,7 @@ class HostBidirectionalFS:
                     with self.lock:
                         self.dir_error_until[vp] = (time.time() + 10.0, exc)
                     raise
+                bg_media_candidates: List[str] = []
                 for ent in listing.get("entries", []):
                     ename = ent.get("name", "")
                     if not ename or ename in {".", ".."}:
@@ -2085,6 +2281,11 @@ class HostBidirectionalFS:
                     child_hp = ent.get("path") or f"{target_hp.rstrip('/')}/{ename}"
                     orig_sz = int(ent.get("size") or 0)
                     mt = int(ent.get("mtime") or ts_int)
+
+                    if not is_d and orig_sz > 0:
+                        sfx = Path(ename).suffix.lower()
+                        if sfx in STREAMABLE_EXTENSIONS or sfx in AUDIO_PREFETCH_EXTENSIONS:
+                            bg_media_candidates.append(child_hp)
 
                     is_cand = self._is_fluid_video_candidate(ename, is_d, orig_sz)
                     disp_sz = orig_sz
@@ -2102,18 +2303,21 @@ class HostBidirectionalFS:
                         else:
                             resolved = False
 
-                    children.append(
-                        self._register_node(
-                            child_vp,
-                            child_hp,
-                            is_d,
-                            orig_sz,
-                            disp_sz,
-                            mt,
-                            is_fluid=is_cand,
-                            size_resolved=resolved,
-                        )
+                    reg_node = self._register_node(
+                        child_vp,
+                        child_hp,
+                        is_d,
+                        orig_sz,
+                        disp_sz,
+                        mt,
+                        is_fluid=is_cand,
+                        size_resolved=resolved,
                     )
+                    if resolved and not is_d and self.peak_linker.has_deferred(child_hp):
+                        self._materialize_node_peak(reg_node)
+                    children.append(reg_node)
+                if bg_media_candidates:
+                    self._bg_peak_pool.submit(self._sync_host_peaks_for_paths, bg_media_candidates, 12.0)
 
             with self.lock:
                 self.dir_error_until.pop(vp, None)
@@ -2143,6 +2347,36 @@ class HostBidirectionalFS:
         if name in SYNTHETIC_INDEX_BLOCKERS and (dir_node.vpath == "/" or self._is_volume_root(dir_node.vpath)):
             svp = f"{dir_node.vpath.rstrip('/')}/{name}" if dir_node.vpath != "/" else f"/{name}"
             return self._register_node(svp, "", False, 0, 0, dir_node.mtime, size_resolved=True, is_synthetic_ro=True)
+
+        # 1-B) 호스트 피크파일(.pek) 온디맨드 가상 스트리밍 디렉토리 (/.hs_peaks)
+        if dir_node.vpath == "/" and name == ".hs_peaks":
+            return self.peaks_dir_node
+        if dir_node.vpath == "/.hs_peaks":
+            pinfo = self.peak_linker.get_virtual_pek_info(name)
+            if pinfo is None:
+                return None
+            psz = int(pinfo.get("size") or 0)
+            pmt = int(pinfo.get("mtime") or 0)
+            if psz <= 0:
+                try:
+                    q = urllib.parse.urlencode({"id": pinfo["pek_id"]})
+                    st = self._host_json(f"/api/fluid/peak-stat?{q}", timeout=6.0)
+                    if not st.get("ok") or not st.get("exists"):
+                        return None
+                    psz = int(st.get("size") or 0)
+                    pmt = int(st.get("mtime") or int(time.time()))
+                except Exception:
+                    return None
+            return self._register_node(
+                f"/.hs_peaks/{name}",
+                f"{pinfo['pek_id']}|{pinfo['cs']}",
+                False,
+                psz,
+                psz,
+                pmt,
+                size_resolved=True,
+                is_synthetic_ro=True,
+            )
 
         # 2) macOS AppleDouble (._*) 메타파일은 로컬 메모리에서만 즉시 응답 (0ms, 호스트 NAS 오염 및 불필요한 WAN 요청 0건)
         if name.startswith("._"):
@@ -2201,14 +2435,31 @@ class HostBidirectionalFS:
                     with self.lock:
                         self.neg_dot_cache[cand_vp] = now_ts
 
-        if matched is not None and not matched.is_dir and not matched.size_resolved:
-            self._ensure_node_size_resolved(matched)
+        if matched is not None and not matched.is_dir:
+            if not matched.size_resolved:
+                self._ensure_node_size_resolved(matched)
+            elif self.peak_linker.has_deferred(matched.host_path):
+                self._materialize_node_peak(matched)
         return matched
 
     # ---------- 파일 읽기 / 쓰기 / 생성 / 삭제 / 이름변경 ----------
 
     def read_node(self, node: VirtualNode, offset: int, count: int) -> bytes:
-        if node.is_dir or count <= 0 or node.is_synthetic_ro:
+        if node.is_dir or count <= 0:
+            return b""
+        if node.vpath.startswith("/.hs_peaks/") and "|" in node.host_path:
+            pek_id, target_cs = node.host_path.split("|", 1)
+            host_url, token = self.get_conn_fn()
+            return self.fluid_cache.read_virtual_peak(
+                host_url=host_url,
+                token=token,
+                pek_id=pek_id,
+                target_cs=target_cs,
+                total_size=node.virtual_size,
+                offset=offset,
+                count=count,
+            )
+        if node.is_synthetic_ro:
             return b""
 
         if node.is_ephemeral:
@@ -2323,7 +2574,7 @@ class HostBidirectionalFS:
             self.dir_cache[dir_vpath] = (ts, filtered)
 
     def create_file(self, dir_node: VirtualNode, name: str) -> VirtualNode:
-        if dir_node.vpath in {"/", "/Volumes", "/Users"}:
+        if dir_node.vpath in {"/", "/Volumes", "/Users", "/.hs_peaks"}:
             raise PermissionError("루트 가상 폴더에는 파일을 직접 생성할 수 없습니다.")
 
         now = int(time.time())
@@ -2650,7 +2901,7 @@ class LocalLoopbackNFSServer:
 
     def _pack_fattr3(self, w: XDRWriter, node: VirtualNode) -> None:
         w.pack_uint(NF3DIR if node.is_dir else NF3REG)
-        is_readonly_root = node.vpath in {"/", "/Volumes", "/Users"}
+        is_readonly_root = node.vpath in {"/", "/Volumes", "/Users", "/.hs_peaks"}
         if node.is_dir:
             mode = 0o555 if is_readonly_root else 0o775
         else:
@@ -2813,7 +3064,7 @@ class LocalLoopbackNFSServer:
                 self._pack_post_op_attr(w, None)
                 return
             is_ro = (
-                node.vpath in {"/", "/Volumes", "/Users"}
+                node.vpath in {"/", "/Volumes", "/Users", "/.hs_peaks"}
                 or node.is_synthetic_ro
                 or (not node.is_dir and node.is_fluid_candidate and node.fh not in self.vfs.write_buffers)
             )
@@ -3239,6 +3490,7 @@ class VirtualDriveManager:
                 "nfs_port": self.server.port if (mounted and self.server) else 0,
                 "last_error": self.last_error,
                 "cache": self.fluid_cache.get_metrics(),
+                "peak_links": self.vfs.peak_linker.get_metrics(),
             }
 
     def mount_host_drive(self, host_url: str, token: str = "") -> Dict[str, Any]:

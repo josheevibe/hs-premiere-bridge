@@ -1001,6 +1001,26 @@ class FluidStreamHostEngine:
             segs.append((c_off, o_off, clen))
         return starts, segs
 
+    def peek_virtual_plan(self, file_path: Path, size: int, mtime: int) -> Optional[Dict[str, Any]]:
+        """디스크·RAM에 이미 생성된 가상 컨테이너 플랜만 0.1ms 내 무블로킹 조회한다."""
+        cache_key = (str(file_path), int(size), int(mtime))
+        with self.meta_lock:
+            hit = self.plan_cache.get(cache_key)
+            if hit:
+                return hit
+        sig = self._plan_sig(*cache_key)
+        p_json, p_hdr, p_aux = self._plan_disk_paths(sig)
+        if p_json.is_file():
+            try:
+                disk_plan = json.loads(p_json.read_text(encoding="utf-8"))
+                if disk_plan.get("mode") != "fluid_jit" or (p_hdr.is_file() and p_aux.is_file()):
+                    with self.meta_lock:
+                        self.plan_cache[cache_key] = disk_plan
+                    return disk_plan
+            except Exception:
+                pass
+        return None
+
     def get_virtual_plan(self, file_path: Path) -> Dict[str, Any]:
         self.mark_fluid_activity()
         st = file_path.stat()

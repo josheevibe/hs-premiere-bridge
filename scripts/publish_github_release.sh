@@ -71,10 +71,10 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — 노란 '미디어 보류(Media Pending)' 교착 완전 해결 및 병렬 MTS 직렬화 QoS\n\n"
-    "- **Auto-Save 수백 개 `.prproj` 무다운로드 0.00ms 즉시 크기 확정:** `RFC 1952` GZIP `FCOMMENT` 고정 패딩으로 디렉토리·크기 조회(`GETATTR`/`LOOKUP`) 시 다운로드·압축해제를 100% 제거하고 실제 여는 1개 프로젝트만 변환 (11분 메타데이터 교착 및 노란 미디어 보류 현상 근본 해소)\n"
-    "- **16스레드 병렬 `.MTS` 백그라운드 스캔 단일 세마포어 직렬화 QoS:** 커널 `nfsiod` 다중 병렬 읽기에서도 재생·오픈 중 총 대역폭을 `~3.5 Mbps` 이하로 엄격히 제한\n"
-    "- **프리미어 확장 패널(`HS Color Import`, `HS Face Split`, `HS Zoom`) 동기화 및 가편집 스트리밍 최적화 포함**"
+    f"## HS Premiere Bridge {tag} — 호스트 피크파일(.pek) 무다운로드 자동 가상 연결 엔진\n\n"
+    "- **호스트 피크파일(`.pek`) 무다운로드 자동 연결 (`/.hs_peaks`):** 리모트에서 `.prproj`를 열거나 폴더를 탐색할 때 호스트에 이미 생성된 피크파일 인덱스를 로컬 Premiere 미디어 캐시(`.mcdb`)에 1초 이내 자동 매핑하고, 실제 파형 데이터는 헤더 해시(`ContentState`)를 실시간 보정해 가상 드라이브에서 온디맨드 스트리밍·캐싱 (새 에피소드 오픈 시 수십 시간 오디오 파형 재스캔 0건)\n"
+    "- **Auto-Save 수백 개 `.prproj` 무다운로드 0.00ms 즉시 크기 확정 및 노란 미디어 보류 방지**\n"
+    "- **16스레드 병렬 `.MTS` 백그라운드 스캔 단일 세마포어 직렬화 QoS (`~3.5 Mbps`)**"
 )
 
 try:

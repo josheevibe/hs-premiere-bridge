@@ -62,11 +62,12 @@ from env_migrator import (
     urlopen_with_macos_certs,
 )
 from fluid_stream_server import FluidStreamHostEngine, STREAMABLE_EXTENSIONS
+from peak_cache_bridge import HostPeakCacheIndex, patch_pek_chunk_content_state
 from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
-from virtual_drive import VirtualDriveManager
+from virtual_drive import PASSTHROUGH_MAX_BYTES, VirtualDriveManager
 
-DAEMON_VERSION = "3.5.2"
+DAEMON_VERSION = "3.6.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -660,6 +661,9 @@ class BridgeState:
         self.virtual_drive = VirtualDriveManager(self.state_dir)
         self.updater = UpdateManager(self.state_dir)
         self.raw_qos = RawStreamQoSShaper()
+        self.peak_index = HostPeakCacheIndex()
+        if mode == "host":
+            threading.Thread(target=self.peak_index.refresh_index, kwargs={"min_interval_sec": 0.0}, daemon=True).start()
 
         self.settings: Dict[str, Any] = self._load_json(
             self.settings_file,
@@ -790,6 +794,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "/api/fluid/aux-seg",
                 "/api/fluid/wav-plan",
                 "/api/fluid/wav-seg",
+                "/api/fluid/peak-",
                 "/api/fs/stream",
                 "/api/fs/stat",
             )
@@ -1235,6 +1240,63 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if route == "/api/fluid/peak-stat":
+                pek_id = (qs.get("id") or [""])[0].strip()
+                pek_file = self.state.peak_index.get_pek_file_by_id(pek_id)
+                if pek_file is None or not pek_file.is_file():
+                    self._send_json({"ok": True, "exists": False})
+                    return
+                pst = pek_file.stat()
+                self._send_json(
+                    {
+                        "ok": True,
+                        "exists": True,
+                        "size": int(pst.st_size),
+                        "mtime": int(pst.st_mtime),
+                    }
+                )
+                return
+
+            if route == "/api/fluid/peak-stream":
+                pek_id = (qs.get("id") or [""])[0].strip()
+                target_cs = (qs.get("cs") or [""])[0].strip()
+                use_z = (qs.get("z") or ["0"])[0] == "1"
+                pek_file = self.state.peak_index.get_pek_file_by_id(pek_id)
+                if pek_file is None or not pek_file.is_file():
+                    self._send_json({"error": "피크파일을 찾을 수 없습니다.", "code": "ENOENT"}, status=404)
+                    return
+                f_sz = pek_file.stat().st_size
+                r_s = 0
+                r_e = max(0, f_sz - 1)
+                range_hdr = self.headers.get("Range")
+                if range_hdr and range_hdr.startswith("bytes="):
+                    m = re.match(r"bytes=(\d+)-(\d+)", range_hdr)
+                    if m:
+                        r_s = int(m.group(1))
+                        r_e = min(f_sz - 1, int(m.group(2)))
+                if f_sz == 0 or r_s > r_e or r_s >= f_sz:
+                    self._send_bytes(b"")
+                    return
+                r_len = min(r_e - r_s + 1, 4 * 1024 * 1024)
+                with pek_file.open("rb") as pf:
+                    pf.seek(r_s)
+                    slice_raw = pf.read(r_len)
+                if target_cs:
+                    slice_raw = patch_pek_chunk_content_state(slice_raw, r_s, target_cs)
+                if use_z and len(slice_raw) >= 512:
+                    comp = zlib.compress(slice_raw, level=1)
+                    if len(comp) < len(slice_raw):
+                        self._send_bytes(
+                            comp,
+                            extra_headers={
+                                "X-Bridge-Codec": "zlib",
+                                "X-Raw-Length": str(len(slice_raw)),
+                            },
+                        )
+                        return
+                self._send_bytes(slice_raw, extra_headers={"X-Bridge-Codec": "raw", "X-Raw-Length": str(len(slice_raw))})
+                return
+
             # ---------- 호스트 파일시스템 엔드포인트 ----------
 
             if route == "/api/fs/roots":
@@ -1479,6 +1541,24 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 return
 
             # ---------- 호스트 권한 서킷 브레이커 재확인 및 양방향 파일 쓰기 API ----------
+
+            if route == "/api/fluid/peak-index":
+                body = self._read_json_body()
+                raw_paths = body.get("paths") or []
+                if not isinstance(raw_paths, list):
+                    self._send_json({"error": "paths 배열이 필요합니다."}, status=400)
+                    return
+                entries = self.state.peak_index.resolve_peaks_for_paths(
+                    raw_paths=raw_paths[:2500],
+                    resolve_path_fn=resolve_existing_unicode_path,
+                    is_allowed_fn=is_allowed_host_fs_path,
+                    is_fluid_candidate_fn=lambda nm, sz: (
+                        sz > PASSTHROUGH_MAX_BYTES and Path(nm).suffix.lower() in STREAMABLE_EXTENSIONS
+                    ),
+                    peek_fluid_plan_fn=self.state.fluid_host.peek_virtual_plan,
+                )
+                self._send_json({"ok": True, "entries": entries, "count": len(entries)})
+                return
 
             if route == "/api/host/recheck-permissions":
                 if not self._is_localhost():
