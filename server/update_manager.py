@@ -26,13 +26,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.7.0"
-APP_BUILD = 370
+APP_VERSION = "3.8.0"
+APP_BUILD = 380
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "초고속 미디어 리링크 엔진 탑재(.prproj 오픈 시 참조 경로·플랜·가상 헤더 일괄 번들 적재, "
-    "정품 VideoToolbox 끝단 검증 패스트패스, GOP 0+1 단일 왕복 및 호스트 멀티워커 선행 웜업, 오디오 마이크로 프로브 직결로 리링크 소요 시간 대폭 단축) "
-    "및 호스트 피크파일(.pek) 무다운로드 자동 연결 포함"
+    "타임라인 시퀀스 컷 시작점(Cut In-Point GOP) 시간순 자동 선행 웜업 및 2레인 재생 QoS 우선순위 스케줄러 탑재로 "
+    "컷 전환 시크 스파이크와 빈(Bin) 썸네일 스캔 경합 제거, 초고속 미디어 리링크 번들 및 호스트 피크파일 무다운로드 자동 연결 포함"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 

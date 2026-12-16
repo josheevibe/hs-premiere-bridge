@@ -22,6 +22,7 @@ HS Premiere Bridge v3.1.0 — Rock-Solid Bidirectional Finder Virtual Drive & Fl
 """
 
 import base64
+import bisect
 import collections
 import concurrent.futures
 import gzip
@@ -54,6 +55,7 @@ from fluid_stream_server import (
     PASSTHROUGH_MAX_BYTES,
     STREAMABLE_EXTENSIONS,
     build_synthetic_probe_hsgp_packet,
+    extract_prproj_active_cut_inpoints,
     unpack_and_pad_gop_packet,
 )
 from peak_cache_bridge import PEAK_CAPABLE_EXTENSIONS, RemotePeakLinker, VIRTUAL_PEK_NAME_RE
@@ -639,6 +641,8 @@ class RemoteFluidCache:
         self.header_cache: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         # (sig, gop_idx) -> (expire_ts, padded_gop_bytes) — 리링크 끝단(EOF) 잘림 검증 전용 단기 RAM 캐시(디스크 미오염)
         self.ephemeral_tail_probes: "collections.OrderedDict[Tuple[str, int], Tuple[float, bytes]]" = collections.OrderedDict()
+        # NFC(host_path) -> 정렬된 타임라인 실제 편집 컷 시작 시각(초) 목록 (컷 전환 첫 GOP의 고우선순위 play QoS 분류용)
+        self.known_cut_secs_by_file: Dict[str, List[float]] = {}
 
         # 리모트 로컬 AudioToolbox AAC->PCM 고속 디코더 워커 풀 (16초 오디오 4ms 복원)
         self._audio_dec_workers: List[FluidHardwareWorker] = []
@@ -717,6 +721,7 @@ class RemoteFluidCache:
             self.wav_plan_cache.clear()
             self.header_cache.clear()
             self.ephemeral_tail_probes.clear()
+            self.known_cut_secs_by_file.clear()
             self.seek_gen_by_file.clear()
             self.pf_video_targets.clear()
             self.pf_video_active.clear()
@@ -729,6 +734,33 @@ class RemoteFluidCache:
                 shutil.rmtree(sub, ignore_errors=True)
             else:
                 sub.unlink(missing_ok=True)
+
+    def register_timeline_cut_inpoints(self, cuts: List[Tuple[str, float]]) -> None:
+        if not cuts:
+            return
+        grouped: Dict[str, List[float]] = {}
+        for fp, sec in cuts:
+            nfp = unicodedata.normalize("NFC", fp)
+            grouped.setdefault(nfp, []).append(max(0.0, float(sec)))
+        for k in grouped:
+            grouped[k].sort()
+        with self.lock:
+            self.known_cut_secs_by_file = grouped
+
+    def is_known_timeline_cut_gop(self, host_path: str, plan: Dict[str, Any], gop_idx: int) -> bool:
+        nfp = unicodedata.normalize("NFC", host_path)
+        with self.lock:
+            secs = self.known_cut_secs_by_file.get(nfp)
+        if not secs:
+            return False
+        fps = max(1.0, float(plan.get("fps") or 29.97002997))
+        gop_sec = (gop_idx * GOP_FRAMES) / fps
+        pos = bisect.bisect_left(secs, gop_sec)
+        if pos < len(secs) and abs(secs[pos] - gop_sec) <= 2.1:
+            return True
+        if pos > 0 and abs(secs[pos - 1] - gop_sec) <= 2.1:
+            return True
+        return False
 
     def get_metrics(self) -> Dict[str, Any]:
         disk_bytes = 0
@@ -1003,6 +1035,7 @@ class RemoteFluidCache:
         is_prefetch: bool = False,
         expected_gen: Optional[int] = None,
         allow_head_pair: bool = False,
+        qos: str = "",
     ) -> bytes:
         if expected_gen is not None:
             with self.lock:
@@ -1055,11 +1088,13 @@ class RemoteFluidCache:
                 except Exception:
                     dfile.unlink(missing_ok=True)
 
+            eff_qos = qos if qos in ("play", "pf", "probe") else ("pf" if is_prefetch else "play")
             q_params = {
                 "path": host_path,
                 "gop": str(gop_idx),
                 "policy": self.quality_policy,
                 "pf": "1" if is_prefetch else "0",
+                "qos": eff_qos,
             }
             if want_pair:
                 q_params["pair"] = "1"
@@ -2062,6 +2097,10 @@ class RemoteFluidCache:
                 ):
                     gop_bytes = self._build_or_get_tail_probe_gop(sig_v, plan, g_idx)
                 if gop_bytes is None:
+                    if cur_streak >= 1 or self.is_known_timeline_cut_gop(host_path, plan, g_idx):
+                        fg_qos = "play"
+                    else:
+                        fg_qos = "probe"
                     gop_bytes = self._fetch_padded_gop(
                         host_url,
                         token,
@@ -2070,6 +2109,7 @@ class RemoteFluidCache:
                         g_idx,
                         is_prefetch=False,
                         allow_head_pair=(g_idx == 0 and prev_seek is None),
+                        qos=fg_qos,
                     )
                 s_in = max(0, cur - gop_start_off)
                 e_in = min(len(gop_bytes), zone_end - gop_start_off)
@@ -2157,7 +2197,9 @@ class RemoteFluidCache:
                     g_to_fetch, end_g, gen = tgt
                     self.pf_video_targets[host_path] = (g_to_fetch + 1, end_g, gen)
                 try:
-                    self._fetch_padded_gop(host_url, token, host_path, plan, g_to_fetch, is_prefetch=True, expected_gen=gen)
+                    self._fetch_padded_gop(
+                        host_url, token, host_path, plan, g_to_fetch, is_prefetch=True, expected_gen=gen, qos="pf"
+                    )
                 except Exception:
                     with self.lock:
                         self.pf_video_active.discard(host_path)
@@ -2503,13 +2545,29 @@ class HostBidirectionalFS:
                     except Exception:
                         pass
 
-    def _prime_project_open_bundle(self, all_host_paths: List[str]) -> bool:
+    def _async_extract_and_register_cuts(self, raw_prproj: bytes, prproj_host_path: str = "") -> None:
+        try:
+            cuts = extract_prproj_active_cut_inpoints(raw_prproj, max_cuts=420)
+            if not cuts:
+                return
+            self.fluid_cache.register_timeline_cut_inpoints(cuts)
+            if not prproj_host_path:
+                self._host_json(
+                    "/api/fluid/prewarm-cuts",
+                    method="POST",
+                    body=json.dumps({"cuts": cuts}).encode("utf-8"),
+                    timeout=18.0,
+                )
+        except Exception:
+            pass
+
+    def _prime_project_open_bundle(self, all_host_paths: List[str], prproj_host_path: str = "") -> bool:
         """
         .prproj 오픈 시 단 1회의 압축 번들 호출(/api/fluid/project-open-bundle)로
         1) 프로젝트가 참조하는 모든 상위 폴더 트리(~140개)
         2) 호스트 피크파일 인덱스(.pek -> .mcdb)
-        3) 기캐시된 모든 영상/WAV 가상 플랜
-        을 일괄 적재하여 리링크 시 발생하던 1,000+회 직렬 네트워크 왕복을 제거한다.
+        3) 기캐시된 모든 영상/WAV 가상 플랜 및 타임라인 실제 컷 시작점(Cut In-Point) 백그라운드 선행 웜업
+        을 일괄 적재하여 리링크 직렬 왕복과 컷 전환 시크 스파이크를 함께 제거한다.
         """
         if not all_host_paths:
             return False
@@ -2520,7 +2578,7 @@ class HostBidirectionalFS:
             bundle = self._host_json(
                 "/api/fluid/project-open-bundle",
                 method="POST",
-                body=json.dumps({"paths": all_host_paths[:1800]}).encode("utf-8"),
+                body=json.dumps({"paths": all_host_paths[:1800], "prproj_path": prproj_host_path}).encode("utf-8"),
                 timeout=35.0,
             )
             if not bundle.get("ok"):
@@ -2676,10 +2734,11 @@ class HostBidirectionalFS:
             # .prproj 오픈 시 폴더 트리 + 피크파일(.mcdb) + 가상 컨테이너 플랜을 단일 압축 번들로 일괄 선행 적재!
             all_paths = extract_prproj_all_host_paths(raw)
             if all_paths:
-                if not self._prime_project_open_bundle(all_paths):
+                if not self._prime_project_open_bundle(all_paths, prproj_host_path=host_path):
                     media_only = [p for p in all_paths if Path(p).suffix.lower() in PEAK_CAPABLE_EXTENSIONS]
                     if media_only:
                         self._sync_host_peaks_for_paths(media_only, timeout=22.0)
+                self._bg_bundle_pool.submit(self._async_extract_and_register_cuts, raw, host_path)
             mp = self.get_mount_point_fn()
             translated = translate_prproj_bytes_on_read(
                 raw,

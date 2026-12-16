@@ -18,6 +18,7 @@ import base64
 import bisect
 import collections
 import concurrent.futures
+import gzip
 import hashlib
 import json
 import math
@@ -27,8 +28,13 @@ import struct
 import subprocess
 import threading
 import time
+import unicodedata
+import xml.etree.ElementTree as ET
+import zlib
 from pathlib import Path
-from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Set, Tuple
+
+PREMIERE_TICKS_PER_SEC = 254016000000.0
 
 # ==================== 고정 슬롯 가상 .mov 상수 (네트워크로는 압축 바이트만 전송, 로컬 RAM에서만 슬롯 패딩) ====================
 
@@ -696,10 +702,21 @@ def inspect_and_plan_virtual_mov(
                 moov_children.append(make_box(bt, bb))
         return make_box(b"moov", b"".join(moov_children))
 
-    # Pass 1: 정확한 synthetic moov 바이트 길이 측정
+    # Pass 1: 정확한 synthetic moov 바이트 길이 측정 및 macOS 커널 NFS 128KB(131,072B) 페이지 경계 정렬
+    # video_data_start를 131,072B 배수로 맞추면 모든 GOP 시작점(FULL_GOP_SLOT_BYTES = 17 * 131,072B)이 커널 페이지와 1:1 일치하여
+    # 임의 시크 시 직전 GOP(g-1) 꼬리 패딩을 불필요하게 읽거나 역방향 시크(g -> g-1)가 발생하는 현상을 원천 차단한다.
     dummy_moov = _assemble_moov(0, 0)
-    header_prefix_len = len(ftyp_raw) + len(dummy_moov)
+    raw_prefix_len = len(ftyp_raw) + len(dummy_moov)
     mdat_hdr_len = 16
+    page_align = 131072
+    rem_align = (raw_prefix_len + mdat_hdr_len) % page_align
+    free_align_box = b""
+    if rem_align != 0:
+        need_pad = page_align - rem_align
+        if need_pad < 8:
+            need_pad += page_align
+        free_align_box = make_box(b"free", b"\x00" * (need_pad - 8))
+    header_prefix_len = raw_prefix_len + len(free_align_box)
     video_data_start = header_prefix_len + mdat_hdr_len
     raw_mirror_start = video_data_start + total_video_virtual_bytes
 
@@ -709,7 +726,7 @@ def inspect_and_plan_virtual_mov(
 
     total_mdat_size = mdat_hdr_len + total_video_virtual_bytes + total_aux_bytes
     mdat_header = struct.pack(">I4sQ", 1, b"mdat", total_mdat_size)
-    header_bytes = ftyp_raw + final_moov + mdat_header
+    header_bytes = ftyp_raw + final_moov + free_align_box + mdat_header
     virtual_total_size = len(header_bytes) + total_video_virtual_bytes + total_aux_bytes
 
     return {
@@ -814,6 +831,7 @@ class FluidHardwareWorker:
         self.engine_bin = engine_bin
         self.lock = threading.Lock()
         self.proc: Optional[subprocess.Popen] = None
+        self.active_path: str = ""
 
     def _ensure_alive(self) -> subprocess.Popen:
         if self.proc is not None and self.proc.poll() is None:
@@ -829,26 +847,31 @@ class FluidHardwareWorker:
         return self.proc
 
     def request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        req_path = str(payload.get("path") or payload.get("src_file") or "")
         with self.lock:
-            for attempt in range(2):
-                proc = self._ensure_alive()
-                try:
-                    assert proc.stdin is not None and proc.stdout is not None
-                    proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-                    proc.stdin.flush()
-                    line = proc.stdout.readline()
-                    if not line:
-                        raise RuntimeError("Fluid worker EOF")
-                    return json.loads(line)
-                except Exception as exc:
+            self.active_path = req_path
+            try:
+                for attempt in range(2):
+                    proc = self._ensure_alive()
                     try:
-                        proc.kill()
-                    except Exception:
-                        pass
-                    self.proc = None
-                    if attempt == 1:
-                        return {"ok": False, "error": str(exc)}
-            return {"ok": False, "error": "Fluid worker unavailable"}
+                        assert proc.stdin is not None and proc.stdout is not None
+                        proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                        proc.stdin.flush()
+                        line = proc.stdout.readline()
+                        if not line:
+                            raise RuntimeError("Fluid worker EOF")
+                        return json.loads(line)
+                    except Exception as exc:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+                        self.proc = None
+                        if attempt == 1:
+                            return {"ok": False, "error": str(exc)}
+                return {"ok": False, "error": "Fluid worker unavailable"}
+            finally:
+                self.active_path = ""
 
     def close(self) -> None:
         with self.lock:
@@ -860,19 +883,219 @@ class FluidHardwareWorker:
                 self.proc = None
 
 
+def extract_prproj_active_cut_inpoints(raw_prproj: bytes, max_cuts: int = 420) -> List[Tuple[str, float]]:
+    """
+    Premiere Pro .prproj XML(gzip 압축 포함)을 파싱하여 실제 편집 시퀀스에서 화면에 재생되는
+    유효 영상 컷들의 (호스트 파일 경로, 원본 내 시작 초 source_in_sec) 목록을 타임라인 시간순(00:00 -> 끝)으로 추출한다.
+    - 직접 미디어 컷(VideoMediaSource) 및 멀티캠 중첩 컷(VideoSequenceSource + SelectedTrackIndex)을 모두 해석.
+    - 비활성화(IsMuted) 트랙/클립, 조정 레이어, 60분 초과 원본 싱크용 통시퀀스, 상위 비디오 트랙에 완전히 가려진 하위 다중 카메라 트랙을 제외하여
+      실제 재생 시 컷 전환이 일어나는 핵심 지점(~150~250개)만 정확히 추출한다.
+    """
+    if not raw_prproj:
+        return []
+    try:
+        xml_bytes = gzip.decompress(raw_prproj) if raw_prproj[:2] == b"\x1f\x8b" else raw_prproj
+        root = ET.fromstring(xml_bytes)
+    except Exception:
+        return []
+
+    by_id: Dict[str, ET.Element] = {}
+    by_uid: Dict[str, ET.Element] = {}
+    for el in root.iter():
+        oid = el.attrib.get("ObjectID")
+        if oid:
+            by_id[oid] = el
+        uid = el.attrib.get("ObjectUID")
+        if uid:
+            by_uid[uid] = el
+
+    def deref(el: Optional[ET.Element]) -> Optional[ET.Element]:
+        if el is None:
+            return None
+        r = el.attrib.get("ObjectRef")
+        if r:
+            return by_id.get(r)
+        u = el.attrib.get("ObjectURef")
+        if u:
+            return by_uid.get(u)
+        return el
+
+    vid_exts = STREAMABLE_EXTENSIONS | {".mxf", ".mts", ".m2ts", ".avi", ".mkv"}
+    raw_seq_tracks: Dict[str, Dict[int, List[Tuple[float, float, float, str, bool, str, int]]]] = {}
+    edit_seq_tracks: Dict[str, Dict[int, List[Tuple[float, float, float, str, bool, str, int]]]] = {}
+    seq_meta: Dict[str, Tuple[str, int]] = {}
+
+    for seq_ord, seq in enumerate(root.iter("Sequence")):
+        suid = seq.attrib.get("ObjectUID") or seq.attrib.get("ObjectID") or ""
+        if not suid:
+            continue
+        seq_meta[suid] = (seq.findtext("Name") or "", seq_ord)
+        raw_tmap: Dict[int, List[Tuple[float, float, float, str, bool, str, int]]] = {}
+        edit_tmap: Dict[int, List[Tuple[float, float, float, str, bool, str, int]]] = {}
+        for tg_ref in seq.findall(".//TrackGroups/TrackGroup/Second"):
+            tg = deref(tg_ref)
+            if tg is None or tg.tag != "VideoTrackGroup":
+                continue
+            for tr_pos, tr_ref in enumerate(tg.findall(".//Tracks/Track")):
+                tr = deref(tr_ref)
+                if tr is None:
+                    continue
+                is_tr_muted = (tr.findtext(".//IsMuted") or "").lower() == "true"
+                t_idx_txt = tr.findtext(".//Index")
+                t_idx = int(t_idx_txt) if (t_idx_txt and t_idx_txt.lstrip("-").isdigit()) else tr_pos
+                raw_items: List[Tuple[float, float, float, str, bool, str, int]] = []
+                edit_items: List[Tuple[float, float, float, str, bool, str, int]] = []
+                for ti_ref in tr.findall(".//TrackItems/TrackItem"):
+                    ti = deref(ti_ref)
+                    if ti is None or ti.tag != "VideoClipTrackItem":
+                        continue
+                    is_ti_muted = (ti.findtext(".//IsMuted") or "").lower() == "true"
+                    try:
+                        ti_s = int(ti.findtext(".//TrackItem/Start") or 0) / PREMIERE_TICKS_PER_SEC
+                        ti_e = int(ti.findtext(".//TrackItem/End") or 0) / PREMIERE_TICKS_PER_SEC
+                    except ValueError:
+                        continue
+                    if ti_e <= ti_s:
+                        continue
+                    sc = deref(ti.find(".//SubClip"))
+                    vc = deref(sc.find("Clip")) if sc is not None else None
+                    if vc is None or (vc.findtext("AdjustmentLayer") or "").lower() == "true":
+                        continue
+                    try:
+                        ip = int(vc.findtext(".//InPoint") or 0) / PREMIERE_TICKS_PER_SEC
+                    except ValueError:
+                        ip = 0.0
+                    src = deref(vc.find(".//Source"))
+                    if src is None:
+                        continue
+                    rec: Optional[Tuple[float, float, float, str, bool, str, int]] = None
+                    if src.tag == "VideoMediaSource":
+                        m = deref(src.find(".//Media"))
+                        fp = ((m.findtext("FilePath") or m.findtext("ActualMediaFilePath") or "") if m is not None else "").strip()
+                        if fp and fp.startswith("/") and Path(fp).suffix.lower() in vid_exts:
+                            rec = (ti_s, ti_e, ip, fp, False, "", -1)
+                    elif src.tag == "VideoSequenceSource":
+                        ns = deref(src.find(".//Sequence"))
+                        ns_uid = (ns.attrib.get("ObjectUID") or ns.attrib.get("ObjectID") or "") if ns is not None else ""
+                        sel_txt = vc.findtext(".//SelectedTrackIndex")
+                        sel_trk = int(sel_txt) if (sel_txt and sel_txt.lstrip("-").isdigit()) else 0
+                        if ns_uid:
+                            rec = (ti_s, ti_e, ip, "", True, ns_uid, sel_trk)
+                    if rec is not None:
+                        raw_items.append(rec)
+                        if not is_tr_muted and not is_ti_muted:
+                            edit_items.append(rec)
+                if raw_items:
+                    raw_items.sort(key=lambda x: x[0])
+                    raw_tmap[t_idx] = raw_items
+                if edit_items:
+                    edit_items.sort(key=lambda x: x[0])
+                    edit_tmap[t_idx] = edit_items
+        if raw_tmap:
+            raw_seq_tracks[suid] = raw_tmap
+        if edit_tmap:
+            edit_seq_tracks[suid] = edit_tmap
+
+    actually_nested_uids: Set[str] = set()
+    for tmap in raw_seq_tracks.values():
+        for lst in tmap.values():
+            for it in lst:
+                if it[4] and it[5]:
+                    actually_nested_uids.add(it[5])
+
+    def _seq_rank(suid: str) -> Tuple[int, int]:
+        nm, ord_idx = seq_meta.get(suid, ("", 0))
+        low = unicodedata.normalize("NFC", nm).lower()
+        score = 0
+        if any(k in low for k in ("수정", "최종", "시사", "마스터", "완")):
+            score -= 5
+        if any(k in low for k in ("copy", "복사", "오디오", "다시 딴", "1차", "백업", "싱크")):
+            score += 10
+        return (score, -ord_idx)
+
+    ranked_suids = sorted(edit_seq_tracks.keys(), key=_seq_rank)
+    out_cuts: List[Tuple[str, float]] = []
+    seen_buckets: Set[Tuple[str, int]] = set()
+
+    for suid in ranked_suids:
+        tmap = edit_seq_tracks[suid]
+        all_layers: List[Tuple[int, float, float, float, str, bool, str, int]] = []
+        for t_idx, lst in tmap.items():
+            for it in lst:
+                all_layers.append((t_idx, *it))
+        if not all_layers:
+            continue
+        min_s = min(x[1] for x in all_layers)
+        max_e = max(x[2] for x in all_layers)
+        span = max_e - min_s
+        if (suid in actually_nested_uids and span > 1800.0) or span > 3900.0:
+            continue
+
+        # 상위 트랙 차폐 필터: 동일 타임라인 시각에 상위 비디오 트랙 2개 이상이 완전히 덮고 있는 하위 카메라 트랙 제외
+        valid_layers = [x for x in all_layers if 0.04 <= (x[2] - x[1]) <= 900.0]
+        seq_resolved: List[Tuple[float, str, float]] = []
+        for t_idx, ti_s, ti_e, ip, fp, is_vss, ns_uid, sel_trk in valid_layers:
+            mid = min(ti_e, ti_s + 0.15)
+            occluders = 0
+            for ot, os_, oe_, *_ in valid_layers:
+                if ot > t_idx and os_ <= (ti_s + 0.02) and oe_ >= (mid - 0.02):
+                    occluders += 1
+                    if occluders >= 2:
+                        break
+            if occluders >= 2:
+                continue
+
+            rel_tl = ti_s - min_s
+            if not is_vss:
+                seq_resolved.append((rel_tl, fp, max(0.0, ip)))
+            else:
+                ntmap = raw_seq_tracks.get(ns_uid)
+                nlst = ntmap.get(sel_trk) if ntmap else None
+                if not nlst:
+                    continue
+                starts = [x[0] for x in nlst]
+                pos = bisect.bisect_right(starts, ip + 0.002) - 1
+                if 0 <= pos < len(nlst):
+                    in_s, in_e, in_ip, in_fp, in_is_vss, _, _ = nlst[pos]
+                    if not in_is_vss and in_fp and ip < (in_e + 0.05):
+                        src_sec = max(0.0, in_ip + (ip - in_s))
+                        seq_resolved.append((rel_tl, in_fp, src_sec))
+
+        seq_resolved.sort(key=lambda x: x[0])
+        for _, c_fp, c_sec in seq_resolved:
+            norm_fp = unicodedata.normalize("NFC", c_fp)
+            b_key = (norm_fp, int(c_sec * 2.0))
+            if b_key in seen_buckets:
+                continue
+            seen_buckets.add(b_key)
+            out_cuts.append((c_fp, round(c_sec, 4)))
+            if len(out_cuts) >= max_cuts:
+                return out_cuts
+
+    return out_cuts
+
+
 class FluidStreamHostEngine:
     """
-    호스트 본체 맥에서 동작하는 실시간 VideoToolbox 스트리밍 엔진 + 실시간 부하 감지 하이브리드 제어기(ABR).
+    호스트 본체 맥에서 동작하는 실시간 VideoToolbox 스트리밍 엔진 + 2레인 QoS 우선순위 스케줄러 + 컷 시작점 선행 프리워머.
     """
 
-    def __init__(self, state_dir: Path, engine_bin: Path, worker_count: int = 10):
+    def __init__(self, state_dir: Path, engine_bin: Path, worker_count: int = 12):
         self.state_dir = state_dir
         self.gop_cache_dir = self.state_dir / "host_fluid_cache"
         self.gop_cache_dir.mkdir(parents=True, exist_ok=True)
         self.plan_disk_dir = self.state_dir / "host_plan_cache_v35"
         self.plan_disk_dir.mkdir(parents=True, exist_ok=True)
         self.engine_bin = engine_bin
-        self.workers = [FluidHardwareWorker(engine_bin) for _ in range(max(1, worker_count))]
+        total_w = max(2, worker_count)
+        self.workers = [FluidHardwareWorker(engine_bin) for _ in range(total_w)]
+        if total_w >= 6:
+            play_cnt = max(4, (total_w * 2) // 3)
+            self.play_workers = self.workers[:play_cnt]
+            self.aux_workers = self.workers[play_cnt:]
+        else:
+            self.play_workers = self.workers
+            self.aux_workers = self.workers
         self._rr_lock = threading.Lock()
         self._rr_idx = 0
 
@@ -886,22 +1109,29 @@ class FluidStreamHostEngine:
         self.plan_inflight: Dict[str, threading.Event] = {}
         self.prewarm_scheduled: set = set()
         self.gop_prewarm_scheduled: set = set()
+        self.cut_prewarm_scheduled: set = set()
+        self._prewarm_epoch: int = 0
+        self._trickle_cut_lock = threading.Lock()
+        self.probe_qos_sema = threading.Semaphore(2)
         self.prewarm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="plan_warm")
         self.project_gop_warm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="gop0_warm")
 
-        # Singleflight GOP 인코딩 중복 방지
+        # Singleflight GOP 인코딩 중복 방지 & QoS 고우선순위 카운터
         self.inflight_lock = threading.Lock()
         self.inflight_events: Dict[str, threading.Event] = {}
         self.inflight_count = 0
+        self.high_pri_inflight = 0
 
         # 실시간 부하 감지 하이브리드(ABR) 텔레메트리
         self.telemetry_lock = threading.Lock()
-        self.quality_policy = "auto"  # "auto" | "high" | "balanced" | "turbo"
+        self.quality_policy = "auto"  # "auto" | "high" | "balanced" | "turbo" | "ultra_low"
         self.recent_stream_hits: Dict[str, float] = {}  # path -> last_request_ts
         self.ewma_encode_ms: float = 120.0
         self.current_auto_tier: str = "high"
         self.total_gops_encoded: int = 0
         self.total_gops_cached: int = 0
+        self.total_cut_gops_prewarmed: int = 0
+        self.qos_probe_throttled: int = 0
         self.last_active_fluid_ts: float = 0.0
         self.last_seq_playback_ts: float = 0.0
         self.recent_history: Deque[Dict[str, Any]] = collections.deque(maxlen=20)
@@ -913,18 +1143,56 @@ class FluidStreamHostEngine:
         return (time.time() - self.last_active_fluid_ts) <= window_sec
 
     def is_seq_playback_active(self, window_sec: float = 5.0) -> bool:
-        """리링크 프로브(gop 0, 1, tail)가 아닌 실제 본편 타임라인 재생이 진행 중인지 판별한다."""
+        """리링크 프로브나 빈 썸네일 단발 요청이 아닌 실제 본편 타임라인 연속 재생이 진행 중인지 판별한다."""
         return (time.time() - self.last_seq_playback_ts) <= window_sec
 
-    def _pick_worker(self, affinity_key: str = "") -> FluidHardwareWorker:
-        # 동일 영상 파일은 동일 워커로 라우팅하여 Warm AVAssetReader 연속 스트리밍 적중률 극대화!
+    def _active_stream_count(self, window_sec: float = 2.8) -> int:
+        now = time.time()
+        with self.telemetry_lock:
+            cutoff = now - window_sec
+            return sum(1 for ts in self.recent_stream_hits.values() if ts >= cutoff)
+
+    def _pick_play_worker(self, file_path_str: str) -> FluidHardwareWorker:
+        """
+        본편 타임라인 연속 재생 및 순차 프리페치 전용 워커 선택:
+        - 동일 파일은 동일 워커에 고정해 Warm AVAssetReader 무재탐색 연속 디코딩을 유지한다.
+        - 만약 해시가 겹친 '다른 영상 파일'이 해당 워커를 점유 중이면 즉시 비어 있는 재생 워커로 우회(Collision Failover)하여
+          다중 컷 전환 시 워커 뮤텍스 직렬 대기를 제거한다.
+        """
+        pool = self.play_workers
+        idx = zlib.adler32(file_path_str.encode("utf-8", errors="surrogateescape")) % len(pool)
+        w_prim = pool[idx]
+        if not w_prim.lock.locked() or w_prim.active_path == file_path_str:
+            return w_prim
+        for off in range(1, len(pool)):
+            cand = pool[(idx + off) % len(pool)]
+            if not cand.lock.locked():
+                return cand
+        return w_prim
+
+    def _pick_aux_worker(self, affinity_key: str = "", target_path: str = "") -> FluidHardwareWorker:
+        """
+        빈(Bin) 썸네일 단발 프로브, 백그라운드 선행 웜업, 오디오 AAC 인코딩 전용 보조 워커 레인:
+        본편 재생 워커(play_workers)의 뮤텍스나 Warm AVAssetReader를 절대 침범하지 않는다.
+        """
+        pool = self.aux_workers
         if affinity_key:
-            idx = zlib.adler32(affinity_key.encode("utf-8", errors="surrogateescape")) % len(self.workers)
-            return self.workers[idx]
+            idx = zlib.adler32(affinity_key.encode("utf-8", errors="surrogateescape")) % len(pool)
+            w_prim = pool[idx]
+            if not w_prim.lock.locked() or (target_path and w_prim.active_path == target_path):
+                return w_prim
+            for off in range(1, len(pool)):
+                cand = pool[(idx + off) % len(pool)]
+                if not cand.lock.locked():
+                    return cand
+            return w_prim
         with self._rr_lock:
-            w = self.workers[self._rr_idx % len(self.workers)]
+            w = pool[self._rr_idx % len(pool)]
             self._rr_idx += 1
             return w
+
+    def _pick_worker(self, affinity_key: str = "") -> FluidHardwareWorker:
+        return self._pick_aux_worker(affinity_key=affinity_key)
 
     def set_quality_policy(self, policy: str) -> Dict[str, Any]:
         if policy in {"auto", "high", "balanced", "turbo", "ultra_low"}:
@@ -986,8 +1254,11 @@ class FluidStreamHostEngine:
                 "active_streams": active_streams,
                 "ewma_encode_ms": round(self.ewma_encode_ms, 1),
                 "inflight_jobs": self.inflight_count,
+                "high_pri_inflight": self.high_pri_inflight,
                 "total_gops_encoded": self.total_gops_encoded,
                 "total_gops_cached": self.total_gops_cached,
+                "cut_gops_prewarmed": self.total_cut_gops_prewarmed,
+                "qos_probe_throttled": self.qos_probe_throttled,
                 "recent_history": list(self.recent_history),
             }
 
@@ -1286,15 +1557,143 @@ class FluidStreamHostEngine:
                 return True
         return False
 
-    def prewarm_project_media_async(self, video_paths: List[Path], wav_paths: List[Path]) -> None:
+    def _warm_cut_inpoint_window(
+        self,
+        vp: Path,
+        pl: Dict[str, Any],
+        src_sec: float,
+        my_epoch: int,
+    ) -> None:
+        if self._prewarm_epoch != my_epoch:
+            return
+        num_gops = int(pl.get("num_gops") or 0)
+        if num_gops <= 0:
+            return
+        fps = float(pl.get("fps") or 29.97002997)
+        cut_gop = max(0, min(num_gops - 1, int(round(max(0.0, src_sec) * fps)) // GOP_FRAMES))
+        target_gops = []
+        for g_cand in (max(0, cut_gop - 2), max(0, cut_gop - 1), cut_gop, min(num_gops - 1, cut_gop + 1)):
+            if g_cand not in target_gops and not self._is_gop_cached_on_disk(vp, pl, g_cand):
+                target_gops.append(g_cand)
+        if not target_gops:
+            return
+
+        # 본편 재생 중에는 유휴 구간(단일/2캠 & 대기큐 0 & EWMA < 155ms)에서만 단일 스레드 트리클(Trickle)로 조용히 선행 웜업하고,
+        # 재생 부하가 있거나 다중 스트림 구간에서는 즉시 대기하여 실시간 재생 지연을 0ms로 보호한다.
+        wait_loops = 0
+        while self._prewarm_epoch == my_epoch and wait_loops < 240:
+            if not self.is_seq_playback_active(window_sec=3.0):
+                if self.inflight_count < 4:
+                    break
+            else:
+                if (
+                    self.high_pri_inflight == 0
+                    and self.inflight_count == 0
+                    and self._active_stream_count() <= 2
+                    and self.ewma_encode_ms < 155.0
+                ):
+                    break
+            time.sleep(0.35)
+            wait_loops += 1
+
+        if self._prewarm_epoch != my_epoch:
+            return
+
+        def _encode_window() -> None:
+            for g_idx in target_gops:
+                if self._prewarm_epoch != my_epoch:
+                    return
+                if self.is_seq_playback_active(window_sec=2.5) and (
+                    self.high_pri_inflight > 0 or self._active_stream_count() > 2 or self.ewma_encode_ms >= 165.0
+                ):
+                    return
+                if not self._is_gop_cached_on_disk(vp, pl, g_idx):
+                    try:
+                        self.get_encoded_gop_packet(
+                            vp,
+                            g_idx,
+                            client_policy="ultra_low",
+                            is_prefetch=True,
+                            is_bg_prewarm=True,
+                            qos="prewarm",
+                        )
+                    except Exception:
+                        return
+
+        if self.is_seq_playback_active(window_sec=3.0):
+            with self._trickle_cut_lock:
+                _encode_window()
+        else:
+            _encode_window()
+
+    def prewarm_timeline_cuts_async(
+        self,
+        cut_inpoints: List[Tuple[str, float]],
+        resolve_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
+        epoch_override: Optional[int] = None,
+    ) -> None:
+        if not cut_inpoints:
+            return
+        with self.meta_lock:
+            my_epoch = epoch_override if epoch_override is not None else self._prewarm_epoch
+
+        def _run_cuts() -> None:
+            for raw_fp, src_sec in cut_inpoints[:420]:
+                if self._prewarm_epoch != my_epoch:
+                    return
+                vp = Path(raw_fp)
+                if not vp.is_file() and resolve_path_fn is not None:
+                    found = resolve_path_fn(raw_fp)
+                    if found is not None:
+                        vp = found
+                if not vp.is_file():
+                    continue
+                try:
+                    pl = self.get_virtual_plan(vp)
+                except Exception:
+                    continue
+                if pl.get("mode") != "fluid_jit":
+                    continue
+                ck = (str(vp), int(pl["orig_size"]), int(pl["mtime"]), int(src_sec * 2.0))
+                with self.meta_lock:
+                    if ck in self.cut_prewarm_scheduled:
+                        continue
+                    self.cut_prewarm_scheduled.add(ck)
+                    if len(self.cut_prewarm_scheduled) > 8192:
+                        self.cut_prewarm_scheduled.clear()
+                f = self.project_gop_warm_pool.submit(self._warm_cut_inpoint_window, vp, pl, float(src_sec), my_epoch)
+                if self.is_seq_playback_active(window_sec=3.0):
+                    # 재생 중에는 워커 큐 폭주 없이 1개 컷씩 순차 트리클 진행
+                    try:
+                        f.result(timeout=15.0)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_run_cuts, daemon=True, name="cut_inpoint_warm").start()
+
+    def prewarm_project_media_async(
+        self,
+        video_paths: List[Path],
+        wav_paths: List[Path],
+        prproj_path: Optional[Path] = None,
+        cut_inpoints: Optional[List[Tuple[str, float]]] = None,
+        resolve_path_fn: Optional[Callable[[str], Optional[Path]]] = None,
+    ) -> None:
         """
         .prproj 오픈 즉시 호스트 멀티코어로:
-        1) 미캐시 영상/WAV의 가상 컨테이너 플랜(moov/wavplan)을 병렬 선행 파싱하고,
-        2) 미캐시 영상의 앞단 리링크·썸네일 검증 구간(GOP 0 + GOP 1 연속 30프레임)을 유휴 하드웨어 워커들로 선행 인코딩한다.
-        단, 실제 타임라인 본편 재생(is_seq_playback_active)이 감지되면 즉시 양보하여 재생 지연을 0ms로 보호한다.
+        1) 이전 프로젝트의 잔여 백그라운드 웜업 세대(epoch)를 즉시 취소하고,
+        2) 미캐시 영상/WAV의 가상 컨테이너 플랜(moov/wavplan)을 병렬 선행 파싱하며,
+        3) 미캐시 영상의 앞단 리링크·썸네일 검증 구간(GOP 0 + GOP 1)을 보조 워커 레인에서 선행 인코딩한 뒤,
+        4) 실제 타임라인 시퀀스의 컷 전환 시작 지점(Cut In-Point GOP-1, GOP, GOP+1)을 시간순(00:00 -> 끝)으로 선행 웜업한다.
         """
+        with self.meta_lock:
+            self._prewarm_epoch += 1
+            my_epoch = self._prewarm_epoch
+
         def _coordinator() -> None:
             for wp in wav_paths[:160]:
+                if self._prewarm_epoch != my_epoch:
+                    return
                 if self.is_seq_playback_active():
                     time.sleep(0.4)
                 try:
@@ -1306,6 +1705,8 @@ class FluidStreamHostEngine:
             ready_videos: List[Tuple[Path, Dict[str, Any]]] = []
 
             def _warm_plan(vp: Path) -> Optional[Tuple[Path, Dict[str, Any]]]:
+                if self._prewarm_epoch != my_epoch:
+                    return None
                 try:
                     if not vp.is_file():
                         return None
@@ -1326,6 +1727,8 @@ class FluidStreamHostEngine:
 
             futs = [self.prewarm_pool.submit(_warm_plan, vp) for vp in dedup_v]
             for f in futs:
+                if self._prewarm_epoch != my_epoch:
+                    return
                 try:
                     r = f.result(timeout=25.0)
                     if r is not None:
@@ -1334,24 +1737,34 @@ class FluidStreamHostEngine:
                     pass
 
             def _warm_head_gop_pair(item: Tuple[Path, Dict[str, Any]]) -> None:
+                if self._prewarm_epoch != my_epoch:
+                    return
                 vp, pl = item
-                # 본편 타임라인 재생 중에는 백그라운드 썸네일/리링크 웜업을 즉시 일시정지하여 실시간 스트리밍 최우선 보장
                 wait_loops = 0
                 while (self.is_seq_playback_active() or self.inflight_count >= 4) and wait_loops < 120:
+                    if self._prewarm_epoch != my_epoch:
+                        return
                     time.sleep(0.5)
                     wait_loops += 1
-                if self.is_seq_playback_active():
+                if self._prewarm_epoch != my_epoch or self.is_seq_playback_active():
                     return
                 try:
                     if not self._is_gop_cached_on_disk(vp, pl, 0):
-                        self.get_encoded_gop_packet(vp, 0, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True)
+                        self.get_encoded_gop_packet(
+                            vp, 0, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True, qos="prewarm"
+                        )
                     if int(pl.get("num_gops") or 0) >= 2 and not self._is_gop_cached_on_disk(vp, pl, 1):
-                        if not self.is_seq_playback_active():
-                            self.get_encoded_gop_packet(vp, 1, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True)
+                        if self._prewarm_epoch == my_epoch and not self.is_seq_playback_active():
+                            self.get_encoded_gop_packet(
+                                vp, 1, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True, qos="prewarm"
+                            )
                 except Exception:
                     pass
 
+            head_futs = []
             for vp, pl in ready_videos:
+                if self._prewarm_epoch != my_epoch:
+                    return
                 sig = self._plan_sig(str(vp), int(pl["orig_size"]), int(pl["mtime"]))
                 if self._is_gop_cached_on_disk(vp, pl, 0) and (
                     int(pl.get("num_gops") or 0) < 2 or self._is_gop_cached_on_disk(vp, pl, 1)
@@ -1363,7 +1776,26 @@ class FluidStreamHostEngine:
                     self.gop_prewarm_scheduled.add(sig)
                     if len(self.gop_prewarm_scheduled) > 4096:
                         self.gop_prewarm_scheduled.clear()
-                self.project_gop_warm_pool.submit(_warm_head_gop_pair, (vp, pl))
+                head_futs.append(self.project_gop_warm_pool.submit(_warm_head_gop_pair, (vp, pl)))
+
+            # 리링크용 GOP 0+1 웜업과 병행해 .prproj 타임라인 실제 컷 시작점(Cut In-Point) 목록을 파싱
+            cuts_to_warm: List[Tuple[str, float]] = list(cut_inpoints or [])
+            if not cuts_to_warm and prproj_path is not None and prproj_path.is_file():
+                try:
+                    cuts_to_warm = extract_prproj_active_cut_inpoints(prproj_path.read_bytes(), max_cuts=420)
+                except Exception:
+                    cuts_to_warm = []
+
+            for hf in head_futs:
+                if self._prewarm_epoch != my_epoch:
+                    return
+                try:
+                    hf.result(timeout=45.0)
+                except Exception:
+                    pass
+
+            if self._prewarm_epoch == my_epoch and cuts_to_warm:
+                self.prewarm_timeline_cuts_async(cuts_to_warm, resolve_path_fn=resolve_path_fn, epoch_override=my_epoch)
 
         threading.Thread(target=_coordinator, daemon=True, name="proj_open_warm").start()
 
@@ -1376,11 +1808,15 @@ class FluidStreamHostEngine:
         리링크 및 파일 최초 오픈 시 Premiere가 항상 연속으로 요청하는 GOP 0 + GOP 1(0.0~1.0초, 30프레임)을
         동일 Warm AVAssetReader 워커에서 연속 인코딩하여 단일 HTTP 왕복('HSG2')으로 반환한다.
         """
-        pkt0, meta0 = self.get_encoded_gop_packet(file_path, 0, client_policy=client_policy, is_prefetch=False)
+        pkt0, meta0 = self.get_encoded_gop_packet(
+            file_path, 0, client_policy=client_policy, is_prefetch=False, qos="probe"
+        )
         plan = self.get_virtual_plan(file_path)
         if int(plan.get("num_gops") or 0) < 2:
             return pkt0, {"pair": False, **meta0}
-        pkt1, meta1 = self.get_encoded_gop_packet(file_path, 1, client_policy=client_policy, is_prefetch=True)
+        pkt1, meta1 = self.get_encoded_gop_packet(
+            file_path, 1, client_policy=client_policy, is_prefetch=True, qos="probe"
+        )
         packed = b"HSG2" + struct.pack(">II", len(pkt0), len(pkt1)) + pkt0 + pkt1
         tot_ms = round(float(meta0.get("encode_ms", 0.0)) + float(meta1.get("encode_ms", 0.0)), 1)
         return packed, {"pair": True, "tier": meta0.get("tier", "ultra_low"), "encode_ms": tot_ms}
@@ -1392,13 +1828,21 @@ class FluidStreamHostEngine:
         client_policy: str = "",
         is_prefetch: bool = False,
         is_bg_prewarm: bool = False,
+        qos: str = "",
     ) -> Tuple[bytes, Dict[str, Any]]:
         """
         지정된 영상의 `gop_index` 구간(0.5초 = 15프레임) 압축 패킷(`HSGP`)을 반환한다.
         - 이미 캐시된 GOP는 0.1ms 내 디스크에서 즉시 반환.
-        - 미캐시 GOP는 실시간 부하 감지 하이브리드 비트레이트로 즉석 하드웨어 인코딩하여 반환.
+        - 미캐시 GOP는 2레인 QoS 우선순위(본편 순차 재생 play/pf vs 빈 썸네일 probe/prewarm) 및 실시간 부하 감지 ABR로 인코딩한다.
         """
-        if not is_bg_prewarm:
+        if is_bg_prewarm:
+            eff_qos = "prewarm"
+        elif qos in ("play", "pf", "probe", "prewarm"):
+            eff_qos = qos
+        else:
+            eff_qos = "pf" if is_prefetch else "play"
+
+        if eff_qos != "prewarm":
             self.mark_fluid_activity()
         plan = self.get_virtual_plan(file_path)
         if plan["mode"] != "fluid_jit":
@@ -1408,13 +1852,16 @@ class FluidStreamHostEngine:
         if gop_index < 0 or gop_index >= num_gops:
             raise IndexError(f"GOP index out of range: {gop_index}/{num_gops}")
 
-        if not is_bg_prewarm and not is_prefetch and 2 <= gop_index < max(2, num_gops - 2):
+        if eff_qos == "play" and 2 <= gop_index < max(2, num_gops - 2):
             self.last_seq_playback_ts = time.time()
 
+        should_track_stream = eff_qos in ("play", "pf") or (
+            eff_qos == "probe" and not self.is_seq_playback_active(window_sec=2.5)
+        )
         tier_key = self._decide_tier_for_request(
             str(file_path),
             client_hint_tier=client_policy if client_policy in HYBRID_TIERS else "",
-            track_stream=not is_bg_prewarm,
+            track_stream=should_track_stream,
         )
         bitrate = HYBRID_TIERS[tier_key]["bitrate"]
 
@@ -1422,7 +1869,6 @@ class FluidStreamHostEngine:
         file_hash = hashlib.sha1(
             f"{file_path}|{plan['orig_size']}|{plan['mtime']}".encode("utf-8", errors="surrogateescape")
         ).hexdigest()[:16]
-        # 고화질로 재요청할 수 있도록 티어 무관 기본 캐시 확인 (단, 고정 고화질 정책이면 해당 티어 우선)
         exact_cache = self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_{tier_key}.hsgp"
         any_candidates = [
             exact_cache,
@@ -1438,39 +1884,56 @@ class FluidStreamHostEngine:
                     if len(data) > 16 and data[:4] == b"HSGP":
                         with self.telemetry_lock:
                             self.total_gops_cached += 1
-                        return data, {"tier": tier_key, "cached": True, "encode_ms": 0.1}
+                        return data, {"tier": tier_key, "cached": True, "encode_ms": 0.1, "qos": eff_qos}
                 except OSError:
                     pass
 
         flight_key = f"{file_hash}:{gop_index}"
         wait_ev: Optional[threading.Event] = None
+        is_high_pri = eff_qos == "play"
         with self.inflight_lock:
             if flight_key in self.inflight_events:
                 wait_ev = self.inflight_events[flight_key]
+                is_high_pri = False
             else:
                 wait_ev = None
                 self.inflight_events[flight_key] = threading.Event()
                 self.inflight_count += 1
+                if is_high_pri:
+                    self.high_pri_inflight += 1
 
         if wait_ev is not None:
             wait_ev.wait(timeout=15.0)
             for cand in any_candidates:
                 if cand.is_file():
-                    return cand.read_bytes(), {"tier": tier_key, "cached": True, "encode_ms": 0.2}
+                    return cand.read_bytes(), {"tier": tier_key, "cached": True, "encode_ms": 0.2, "qos": eff_qos}
 
+        acquired_probe_sema = False
         try:
             start_frame = gop_index * GOP_FRAMES
             expected_frames = min(GOP_FRAMES, plan["total_frames"] - start_frame)
             start_ts = start_frame * plan["frame_dur"]
             tmp_out = self.gop_cache_dir / f".tmp_{file_hash}_{gop_index}_{threading.get_ident()}.hsgp"
 
-            # 장편 카메라 원본(>=30초, 60 GOP 이상)은 앞단(gop<10) 프로브와 본편 타임라인을 분리하고,
-            # 단편 인서트 클립(<30초, 60 GOP 미만)은 0초부터 끝까지 재생되므로 g10(5초) 경계 스위치 없이 끝단(EOF) 프로브만 분리!
-            if num_gops >= 60:
-                lane = "probe" if gop_index < 10 else "main"
+            if eff_qos in ("play", "pf"):
+                worker = self._pick_play_worker(str(file_path))
             else:
-                lane = "tail" if (num_gops >= 8 and gop_index == num_gops - 1) else "main"
-            worker = self._pick_worker(affinity_key=f"{file_path}#{lane}")
+                # 본편 연속 재생 중에 프로젝트 빈(Bin) 포스터 썸네일 등 비순차 프로브가 몰리면
+                # 보조 레인 동시 2개로 페이싱하고 고우선순위 컷 전환이 진행 중일 때 짧게 양보한다.
+                if eff_qos == "probe" and self.is_seq_playback_active(window_sec=2.5):
+                    self.probe_qos_sema.acquire()
+                    acquired_probe_sema = True
+                    throttled_once = False
+                    for _ in range(6):
+                        if self.high_pri_inflight < 2:
+                            break
+                        throttled_once = True
+                        time.sleep(0.02)
+                    if throttled_once:
+                        with self.telemetry_lock:
+                            self.qos_probe_throttled += 1
+                worker = self._pick_aux_worker(affinity_key=f"aux:{file_path}", target_path=str(file_path))
+
             res = worker.request(
                 {
                     "cmd": "gop",
@@ -1494,26 +1957,33 @@ class FluidStreamHostEngine:
             elapsed_ms = float(res.get("elapsed_ms") or 100.0)
 
             with self.telemetry_lock:
-                if not is_bg_prewarm:
+                if eff_qos in ("play", "pf"):
                     self.ewma_encode_ms = (0.72 * self.ewma_encode_ms) + (0.28 * elapsed_ms)
+                elif eff_qos == "prewarm" and gop_index >= 2:
+                    self.total_cut_gops_prewarmed += 1
                 self.total_gops_encoded += 1
-                if not is_bg_prewarm:
+                if eff_qos != "prewarm":
                     self.recent_history.append(
                         {
                             "ts": int(time.time()),
                             "file": file_path.name,
                             "gop": gop_index,
                             "tier": tier_key,
+                            "qos": eff_qos,
                             "ms": elapsed_ms,
                             "bytes": len(data),
                         }
                     )
 
-            return data, {"tier": tier_key, "cached": False, "encode_ms": elapsed_ms}
+            return data, {"tier": tier_key, "cached": False, "encode_ms": elapsed_ms, "qos": eff_qos}
         finally:
+            if acquired_probe_sema:
+                self.probe_qos_sema.release()
             with self.inflight_lock:
                 ev = self.inflight_events.pop(flight_key, None)
                 self.inflight_count = max(0, self.inflight_count - 1)
+                if is_high_pri:
+                    self.high_pri_inflight = max(0, self.high_pri_inflight - 1)
                 if ev:
                     ev.set()
 
@@ -1610,7 +2080,7 @@ class FluidStreamHostEngine:
         try:
             file_off = int(wp["data_offset"]) + seg_index * int(wp["seg_bytes"])
             tmp_m4a = self.gop_cache_dir / f".tmp_wava_{fhash}_{seg_index}_{threading.get_ident()}.m4a"
-            worker = self._pick_worker(affinity_key=f"aud:{file_path}:{seg_index % 4}")
+            worker = self._pick_aux_worker(affinity_key=f"aud:{file_path}:{seg_index % 4}", target_path=str(file_path))
             res = worker.request(
                 {
                     "cmd": "audio_enc",
@@ -1694,7 +2164,7 @@ class FluidStreamHostEngine:
             pcm_raw = self.read_compacted_aux_slice(file_path, aux_off, want_bytes)
             tmp_pcm.write_bytes(pcm_raw)
 
-            worker = self._pick_worker(affinity_key=f"auxaud:{file_path}:{seg_index % 4}")
+            worker = self._pick_aux_worker(affinity_key=f"auxaud:{file_path}:{seg_index % 4}", target_path=str(tmp_pcm))
             res = worker.request(
                 {
                     "cmd": "audio_enc",
@@ -1721,6 +2191,3 @@ class FluidStreamHostEngine:
                 ev = self.inflight_events.pop(fkey, None)
                 if ev:
                     ev.set()
-
-
-import zlib

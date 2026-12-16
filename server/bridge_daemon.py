@@ -69,7 +69,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import PASSTHROUGH_MAX_BYTES, VirtualDriveManager
 
-DAEMON_VERSION = "3.7.0"
+DAEMON_VERSION = "3.8.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -1143,6 +1143,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 gop_idx = int((qs.get("gop") or ["0"])[0])
                 policy = (qs.get("policy") or [""])[0].strip()
                 is_pf = (qs.get("pf") or ["0"])[0] == "1"
+                qos_hint = (qs.get("qos") or [""])[0].strip()
                 want_pair = (qs.get("pair") or ["0"])[0] == "1" and gop_idx == 0
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not found.is_file() or not is_allowed_host_fs_path(found):
@@ -1167,6 +1168,7 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     gop_index=gop_idx,
                     client_policy=policy,
                     is_prefetch=is_pf,
+                    qos=qos_hint,
                 )
                 self._send_bytes(
                     pkt,
@@ -1679,9 +1681,35 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                         else:
                             uncached_wavs.append(p_obj)
 
+                raw_prproj_p = str(body.get("prproj_path") or "").strip()
+                prproj_found: Optional[Path] = None
+                if raw_prproj_p:
+                    cand_pr = resolve_existing_unicode_path(raw_prproj_p)
+                    if cand_pr is not None and cand_pr.is_file() and is_allowed_host_fs_path(cand_pr):
+                        prproj_found = cand_pr
+
+                raw_cuts = body.get("cut_inpoints") or []
+                client_cuts: List[Tuple[str, float]] = []
+                if isinstance(raw_cuts, list):
+                    for item in raw_cuts[:420]:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            try:
+                                cp = str(item[0]).strip()
+                                cs = float(item[1])
+                                if cp and _is_safe_indexed_path_str(unicodedata.normalize("NFC", cp)):
+                                    client_cuts.append((cp, max(0.0, cs)))
+                            except (TypeError, ValueError):
+                                pass
+
                 warm_video_targets = list(uncached_videos) + referenced_fluid_videos
-                if warm_video_targets or uncached_wavs:
-                    self.state.fluid_host.prewarm_project_media_async(warm_video_targets, uncached_wavs)
+                if warm_video_targets or uncached_wavs or prproj_found is not None or client_cuts:
+                    self.state.fluid_host.prewarm_project_media_async(
+                        warm_video_targets,
+                        uncached_wavs,
+                        prproj_path=prproj_found,
+                        cut_inpoints=client_cuts,
+                        resolve_path_fn=resolve_existing_unicode_path,
+                    )
 
                 bundle_obj = {
                     "ok": True,
@@ -1711,6 +1739,28 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                         "X-Raw-Length": str(len(raw_json)),
                     },
                 )
+                return
+
+            if route == "/api/fluid/prewarm-cuts":
+                body = self._read_json_body()
+                raw_cuts = body.get("cuts") or []
+                parsed_cuts: List[Tuple[str, float]] = []
+                if isinstance(raw_cuts, list):
+                    for item in raw_cuts[:420]:
+                        if isinstance(item, (list, tuple)) and len(item) >= 2:
+                            try:
+                                cp = str(item[0]).strip()
+                                cs = float(item[1])
+                                if cp and _is_safe_indexed_path_str(unicodedata.normalize("NFC", cp)):
+                                    parsed_cuts.append((cp, max(0.0, cs)))
+                            except (TypeError, ValueError):
+                                pass
+                if parsed_cuts:
+                    self.state.fluid_host.prewarm_timeline_cuts_async(
+                        parsed_cuts,
+                        resolve_path_fn=resolve_existing_unicode_path,
+                    )
+                self._send_json({"ok": True, "scheduled": len(parsed_cuts)})
                 return
 
             if route == "/api/fluid/plan-header-batch":
