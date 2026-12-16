@@ -884,7 +884,7 @@ class FluidStreamHostEngine:
     def mark_fluid_activity(self) -> None:
         self.last_active_fluid_ts = time.time()
 
-    def is_fluid_playback_active(self, window_sec: float = 2.5) -> bool:
+    def is_fluid_playback_active(self, window_sec: float = 5.5) -> bool:
         return (time.time() - self.last_active_fluid_ts) <= window_sec
 
     def _pick_worker(self, affinity_key: str = "") -> FluidHardwareWorker:
@@ -1104,6 +1104,7 @@ class FluidStreamHostEngine:
         """
         if length <= 0 or aux_offset < 0:
             return b""
+        self.mark_fluid_activity()
         plan = self.get_virtual_plan(file_path)
         total_aux = int(plan.get("aux_total_bytes") or 0)
         if aux_offset >= total_aux:
@@ -1250,8 +1251,12 @@ class FluidStreamHostEngine:
             start_ts = start_frame * plan["frame_dur"]
             tmp_out = self.gop_cache_dir / f".tmp_{file_hash}_{gop_index}_{threading.get_ident()}.hsgp"
 
-            # Premiere의 파일 앞단(gop < 10, 0~5초) 미디어 오픈 프로브와 본편 타임라인 컷이 서로 다른 워커에서 병렬 실행되도록 분리!
-            lane = "probe" if gop_index < 10 else "main"
+            # 장편 카메라 원본(>=30초, 60 GOP 이상)은 앞단(gop<10) 프로브와 본편 타임라인을 분리하고,
+            # 단편 인서트 클립(<30초, 60 GOP 미만)은 0초부터 끝까지 재생되므로 g10(5초) 경계 스위치 없이 끝단(EOF) 프로브만 분리!
+            if num_gops >= 60:
+                lane = "probe" if gop_index < 10 else "main"
+            else:
+                lane = "tail" if (num_gops >= 8 and gop_index == num_gops - 1) else "main"
             worker = self._pick_worker(affinity_key=f"{file_path}#{lane}")
             res = worker.request(
                 {

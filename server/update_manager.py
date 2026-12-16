@@ -26,8 +26,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.5.0"
-APP_BUILD = 350
+APP_VERSION = "3.5.1"
+APP_BUILD = 351
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
     "프리미어 확장 패널(CEP·UXP: HS Color Import, HS Face Split, HS Zoom 등) 원클릭 환경 동기화 지원 및 "

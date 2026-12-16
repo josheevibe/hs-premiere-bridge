@@ -66,7 +66,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.5.0"
+DAEMON_VERSION = "3.5.1"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -594,7 +594,7 @@ class RawStreamQoSShaper:
             return
 
         now = time.time()
-        fluid_active = bool(is_fluid_active_fn(2.5))
+        fluid_active = bool(is_fluid_active_fn(5.5))
         is_bulk_seq = False
         wait_sec = 0.0
         with self._lock:
@@ -620,7 +620,7 @@ class RawStreamQoSShaper:
             deadline = time.time() + wait_sec
             while True:
                 rem = deadline - time.time()
-                if rem <= 0 or not is_fluid_active_fn(2.5):
+                if rem <= 0 or not is_fluid_active_fn(5.5):
                     break
                 time.sleep(min(0.12, rem))
 
