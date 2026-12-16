@@ -576,13 +576,16 @@ class RemoteFluidCache:
         self._adec_rr = 0
         eng_bin = self._locate_local_engine_bin()
         if eng_bin is not None:
-            self._audio_dec_workers = [FluidHardwareWorker(eng_bin) for _ in range(3)]
+            self._audio_dec_workers = [FluidHardwareWorker(eng_bin) for _ in range(4)]
 
         # host_path -> (last_gop, gen_id, sequential_streak)
         self.seek_gen_by_file: Dict[str, Tuple[int, int, int]] = {}
-        # host_path -> last_audio_block_idx
-        self.audio_seq_by_file: Dict[str, int] = {}
-        self.prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="fluid_pf")
+        # 파일별 단일 순차 GOP 프리페치 체인 (역순 도착으로 인한 AVAssetReader 역방향 시크 100% 원천 차단!)
+        self.pf_video_targets: Dict[str, Tuple[int, int, int]] = {}  # host_path -> (next_gop, max_gop, gen_id)
+        self.pf_video_active: set = set()
+        # host_path -> last_audio_block_idx / audio timing state
+        self.audio_seq_by_file: Dict[str, Any] = {}
+        self.prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="fluid_pf")
 
         self.quality_policy: str = "auto"
         self.last_host_tier: str = "high"
@@ -645,6 +648,8 @@ class RemoteFluidCache:
             self.wav_plan_cache.clear()
             self.header_cache.clear()
             self.seek_gen_by_file.clear()
+            self.pf_video_targets.clear()
+            self.pf_video_active.clear()
             self.audio_seq_by_file.clear()
             self.cache_hits = 0
             self.network_gops = 0
@@ -1382,16 +1387,29 @@ class RemoteFluidCache:
                         out.extend(seg_pcm[s_in:e_in])
                     cur = seg_start_off + e_in
 
-                # 프로젝트 오픈 시 첫 0번 세그먼트 앞단(<=128KB) 헤더 프로브에서는 불필요한 프리페치를 막고,
-                # 실제 재생/시크 시 +16초(점프 직후) -> +32초(연속 재생 시) 로컬 RAM 선행 디코딩으로 오디오 언더런 0% 보장!
-                if not (last_seg == 0 and e_in <= 131072):
+                # 파일 앞단(<=1) 및 끝단(EOF) 초기화 프로브에서는 불필요한 프리페치를 막고,
+                # 백그라운드 .pek 초고속 파형 스캔(16초 세그먼트를 3초 미만 간격으로 3회 이상 연속 돌파)은 더블 프리페치를 억제하며,
+                # 실제 1x 타임라인 재생에는 +16초 -> +32초 로컬 RAM 선행 디코딩을 적용해 오디오 클럭 언더런 0%를 보장!
+                is_probe_read = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
+                if not is_probe_read:
                     pf_key = f"wavpf:{host_path}"
                     ahead_tuple: Tuple[int, ...] = ()
+                    now_ts = time.time()
                     with self.lock:
-                        prev_s = self.audio_seq_by_file.get(pf_key, -99)
+                        prev_state = self.audio_seq_by_file.get(pf_key)
+                        prev_s = prev_state[0] if isinstance(prev_state, tuple) else -99
+                        prev_ts = prev_state[1] if isinstance(prev_state, tuple) else 0.0
+                        fast_cnt = prev_state[2] if isinstance(prev_state, tuple) else 0
                         if last_seg != prev_s:
-                            self.audio_seq_by_file[pf_key] = last_seg
-                            ahead_tuple = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                            if last_seg == prev_s + 1 and (now_ts - prev_ts) < 3.0:
+                                fast_cnt += 1
+                            elif last_seg != prev_s + 1 or (now_ts - prev_ts) >= 4.0:
+                                fast_cnt = 0
+                            self.audio_seq_by_file[pf_key] = (last_seg, now_ts, fast_cnt)
+                            if fast_cnt >= 3:
+                                ahead_tuple = ()
+                            else:
+                                ahead_tuple = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
                     for ahead in ahead_tuple:
                         ns = last_seg + ahead
                         if ns < num_segs:
@@ -1489,14 +1507,26 @@ class RemoteFluidCache:
                         out.extend(seg_pcm[s_in:e_in])
                     cur = seg_start_off + e_in
 
-                if not (last_seg == 0 and e_in <= 131072):
+                is_aux_probe = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
+                if not is_aux_probe:
                     pf_key = f"auxpf:{host_path}"
                     ahead_tuple2: Tuple[int, ...] = ()
+                    now_ts2 = time.time()
                     with self.lock:
-                        prev_s = self.audio_seq_by_file.get(pf_key, -99)
+                        prev_state2 = self.audio_seq_by_file.get(pf_key)
+                        prev_s = prev_state2[0] if isinstance(prev_state2, tuple) else -99
+                        prev_ts2 = prev_state2[1] if isinstance(prev_state2, tuple) else 0.0
+                        fast_cnt2 = prev_state2[2] if isinstance(prev_state2, tuple) else 0
                         if last_seg != prev_s:
-                            self.audio_seq_by_file[pf_key] = last_seg
-                            ahead_tuple2 = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                            if last_seg == prev_s + 1 and (now_ts2 - prev_ts2) < 3.0:
+                                fast_cnt2 += 1
+                            elif last_seg != prev_s + 1 or (now_ts2 - prev_ts2) >= 4.0:
+                                fast_cnt2 = 0
+                            self.audio_seq_by_file[pf_key] = (last_seg, now_ts2, fast_cnt2)
+                            if fast_cnt2 >= 3:
+                                ahead_tuple2 = ()
+                            else:
+                                ahead_tuple2 = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
                     for ahead in ahead_tuple2:
                         ns = last_seg + ahead
                         if ns < num_segs:
@@ -1563,7 +1593,7 @@ class RemoteFluidCache:
             first_gop = max(0, (cur - vid_start) // FULL_GOP_SLOT_BYTES)
             last_gop = min(num_gops - 1, (zone_end - 1 - vid_start) // FULL_GOP_SLOT_BYTES)
 
-            # 순차 재생 여부 판정 (파인더 QuickLook이나 Premiere 썸네일 단독 1프레임 스캔 시에는 불필요한 +4 GOP 프리페치 원천 차단!)
+            # 순차 재생 여부 판정 (파일 앞단 gop<8 미디어 오픈 프로브에서는 3연속 확인 전까지 프리페치 억제!)
             should_prefetch = False
             with self.lock:
                 prev_gop, prev_gen, prev_streak = self.seek_gen_by_file.get(host_path, (-100, 0, 0))
@@ -1573,7 +1603,9 @@ class RemoteFluidCache:
                 elif 0 <= (first_gop - prev_gop) <= 2 and last_gop >= prev_gop:
                     cur_gen = prev_gen
                     cur_streak = prev_streak + 1
-                    should_prefetch = True
+                    min_req_streak = 2 if last_gop < 8 else 1
+                    if cur_streak >= min_req_streak:
+                        should_prefetch = True
                 else:
                     cur_gen = prev_gen + 1
                     cur_streak = 0
@@ -1588,13 +1620,9 @@ class RemoteFluidCache:
                     out.extend(gop_bytes[s_in:e_in])
                 cur = gop_start_off + e_in
 
-            if should_prefetch:
-                for ahead in range(1, FLUID_PREFETCH_AHEAD_GOPS + 1):
-                    pf_gop = last_gop + ahead
-                    if pf_gop < num_gops:
-                        self.prefetch_pool.submit(
-                            self._safe_prefetch_gop, host_url, token, host_path, plan, pf_gop, cur_gen
-                        )
+            if should_prefetch and (last_gop + 1) < num_gops:
+                max_pf = min(num_gops - 1, last_gop + FLUID_PREFETCH_AHEAD_GOPS)
+                self._schedule_sequential_video_prefetch(host_url, token, host_path, plan, last_gop + 1, max_pf, cur_gen)
 
         # Zone C: Pure Compacted Audio (soun) & Timecode (tmcd) Stream (0 video bytes!)
         if cur < end_off and cur >= raw_start:
@@ -1632,13 +1660,54 @@ class RemoteFluidCache:
 
         return bytes(out)
 
-    def _safe_prefetch_gop(
-        self, host_url: str, token: str, host_path: str, plan: Dict[str, Any], gop_idx: int, gen: int
+    def _schedule_sequential_video_prefetch(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        plan: Dict[str, Any],
+        start_gop: int,
+        max_gop: int,
+        gen: int,
+    ) -> None:
+        launch_chain = False
+        with self.lock:
+            prev_t = self.pf_video_targets.get(host_path)
+            if prev_t is not None and prev_t[2] == gen:
+                next_g = max(prev_t[0], start_gop)
+                end_g = max(prev_t[1], max_gop)
+            else:
+                next_g = start_gop
+                end_g = max_gop
+            self.pf_video_targets[host_path] = (next_g, end_g, gen)
+            if host_path not in self.pf_video_active:
+                self.pf_video_active.add(host_path)
+                launch_chain = True
+        if launch_chain:
+            self.prefetch_pool.submit(self._drain_sequential_video_prefetch, host_url, token, host_path, plan)
+
+    def _drain_sequential_video_prefetch(
+        self, host_url: str, token: str, host_path: str, plan: Dict[str, Any]
     ) -> None:
         try:
-            self._fetch_padded_gop(host_url, token, host_path, plan, gop_idx, is_prefetch=True, expected_gen=gen)
-        except Exception:
-            pass
+            while True:
+                with self.lock:
+                    tgt = self.pf_video_targets.get(host_path)
+                    cur_seek = self.seek_gen_by_file.get(host_path)
+                    if tgt is None or cur_seek is None or tgt[2] != cur_seek[1] or tgt[0] > tgt[1]:
+                        self.pf_video_active.discard(host_path)
+                        return
+                    g_to_fetch, end_g, gen = tgt
+                    self.pf_video_targets[host_path] = (g_to_fetch + 1, end_g, gen)
+                try:
+                    self._fetch_padded_gop(host_url, token, host_path, plan, g_to_fetch, is_prefetch=True, expected_gen=gen)
+                except Exception:
+                    with self.lock:
+                        self.pf_video_active.discard(host_path)
+                    return
+        finally:
+            with self.lock:
+                self.pf_video_active.discard(host_path)
 
 
 # ==================== 양방향 가상 파일 트리 (파일 크기 불변성 + AppleDouble 로컬 처리 + Spotlight 차단) ====================
@@ -3073,7 +3142,7 @@ class VirtualDriveManager:
         self.exact_mirrors: List[str] = []
 
         self.http_pool = HostKeepAlivePool()
-        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v34", self.http_pool)
+        self.fluid_cache = RemoteFluidCache(self.state_dir / "fluid_cache_v35", self.http_pool)
         self.vfs = HostBidirectionalFS(
             get_conn_fn=lambda: (self.host_url, self.token),
             get_mount_point_fn=lambda: self.mount_point or self.mount_base_dir,

@@ -19,10 +19,13 @@ import plistlib
 import re
 import shutil
 import ssl
+import stat
+import subprocess
 import threading
 import time
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -40,6 +43,10 @@ def urlopen_with_macos_certs(req: urllib.request.Request, timeout: float = 30.0)
 FONT_EXTENSIONS = {".ttf", ".otf", ".ttc", ".dfont"}
 LUT_EXTENSIONS = {".cube", ".3dl", ".look", ".itx", ".lut"}
 PLUGIN_BUNDLE_EXTENSIONS = {".plugin", ".bundle", ".prm", ".aex", ".vst3", ".component"}
+
+# Adobe 기본 내장 시작 화면 패널 및 브릿지 자체 확장은 사용자 확장 패널 동기화 목록에서 제외
+EXCLUDED_EXTENSION_IDS = {"com.hs.premiere.remotebridge"}
+EXCLUDED_EXTENSION_PREFIXES = ("com.adobe.ccx.", "com.adobe.butler.")
 
 # 전용 라이선스 데몬·시스템 인스톨러가 필수여서 단순 번들 복사 대신 설치 안내를 띄워야 하는 상용 벤더 키워드
 INSTALLER_REQUIRED_PLUGIN_KEYWORDS = (
@@ -123,14 +130,17 @@ def compute_bundle_fingerprint(bundle_path: Path) -> Tuple[str, int, Dict[str, s
     total_size = 0
     file_count = 0
     latest_mtime = 0.0
+    content_hasher = hashlib.sha256()
     if bundle_path.is_file():
         st = bundle_path.stat()
         total_size = st.st_size
         file_count = 1
         latest_mtime = st.st_mtime
     else:
-        for root, _, files in os.walk(bundle_path):
-            for fname in files:
+        for root, _, files in os.walk(bundle_path, followlinks=True):
+            for fname in sorted(files):
+                if fname.startswith("."):
+                    continue
                 fpath = Path(root) / fname
                 try:
                     st = fpath.stat()
@@ -138,12 +148,66 @@ def compute_bundle_fingerprint(bundle_path: Path) -> Tuple[str, int, Dict[str, s
                     file_count += 1
                     if st.st_mtime > latest_mtime:
                         latest_mtime = st.st_mtime
+                    rel_f = fpath.relative_to(bundle_path).as_posix()
+                    f_sig = compute_fast_fingerprint(fpath) if file_count <= 250 else str(st.st_size)
+                    content_hasher.update(f"{rel_f}:{st.st_size}:{f_sig};".encode("utf-8"))
                 except OSError:
                     continue
 
-    raw_sig = f"{bundle_path.name}|{info_meta['bundle_id']}|{info_meta['version']}|{total_size}|{file_count}"
+    raw_sig = f"{bundle_path.name}|{info_meta['bundle_id']}|{info_meta['version']}|{total_size}|{file_count}|{content_hasher.hexdigest()[:16]}"
     fp = hashlib.sha256(raw_sig.encode("utf-8")).hexdigest()[:24]
     return fp, total_size, info_meta
+
+
+def parse_extension_panel_metadata(ext_dir: Path) -> Dict[str, str]:
+    """Adobe CEP(CSXS/manifest.xml) 또는 UXP(manifest.json) 확장 패널의 메뉴 표시명·ID·버전 추출."""
+    meta = {"bundle_id": ext_dir.name, "version": "", "menu_name": ext_dir.name}
+    cep_xml = ext_dir / "CSXS" / "manifest.xml"
+    if safe_is_file(cep_xml):
+        try:
+            txt = cep_xml.read_text(encoding="utf-8", errors="replace")
+            tree = ET.fromstring(txt)
+            meta["bundle_id"] = (tree.attrib.get("ExtensionBundleId") or ext_dir.name).strip()
+            meta["version"] = (tree.attrib.get("ExtensionBundleVersion") or "").strip()
+            for el in tree.iter():
+                if el.tag.endswith("Menu") and el.text and el.text.strip():
+                    mtxt = el.text.strip()
+                    if not mtxt.startswith("%"):
+                        meta["menu_name"] = mtxt
+                        break
+        except Exception:
+            pass
+        return meta
+
+    uxp_json = ext_dir / "manifest.json"
+    if safe_is_file(uxp_json):
+        try:
+            udata = json.loads(uxp_json.read_text(encoding="utf-8", errors="replace"))
+            meta["bundle_id"] = str(udata.get("id") or ext_dir.name).strip()
+            meta["version"] = str(udata.get("version") or "").strip()
+            nm = udata.get("name")
+            if isinstance(nm, dict):
+                nm = nm.get("ko") or nm.get("default") or nm.get("en") or ext_dir.name
+            if nm:
+                meta["menu_name"] = str(nm).strip()
+        except Exception:
+            pass
+    return meta
+
+
+def ensure_cep_player_debug_mode() -> None:
+    """서명되지 않은 사내/커스텀 CEP 확장 패널(HS Color Import, HS Face Split, HS Zoom 등)이 Premiere Pro에서 즉시 로드되도록 CSXS 디버그 모드를 활성화."""
+    for ver in range(8, 17):
+        try:
+            subprocess.run(
+                ["/usr/bin/defaults", "write", f"com.adobe.CSXS.{ver}", "PlayerDebugMode", "1"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+                check=False,
+            )
+        except Exception:
+            pass
 
 
 def safe_is_dir(p: Path) -> bool:
@@ -574,12 +638,82 @@ class EnvironmentMigrator:
         items.sort(key=lambda x: x["name"].lower())
         return items
 
+    def scan_extensions(self) -> List[Dict[str, Any]]:
+        """Premiere Pro 확장 기능 패널(창 > 확장 기능: CEP 및 UXP)을 사용자/시스템 경로에서 전수 탐색."""
+        ext_roots = [
+            ("user_cep", self.home / "Library" / "Application Support" / "Adobe" / "CEP" / "extensions"),
+            ("system_cep", Path("/Library/Application Support/Adobe/CEP/extensions")),
+            ("user_uxp", self.home / "Library" / "Application Support" / "Adobe" / "UXP" / "Plugins" / "External"),
+            ("system_uxp", Path("/Library/Application Support/Adobe/UXP/extensions")),
+        ]
+        items: List[Dict[str, Any]] = []
+        seen_folder_names: Set[str] = set()
+
+        for scope, root_dir in ext_roots:
+            if not safe_is_dir(root_dir):
+                continue
+            try:
+                entries = sorted(list(root_dir.iterdir()), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+
+            for entry in entries:
+                fname = entry.name
+                low = fname.lower()
+                if fname.startswith(".") or low in EXCLUDED_EXTENSION_IDS:
+                    continue
+                if any(low.startswith(pref) for pref in EXCLUDED_EXTENSION_PREFIXES):
+                    continue
+                if low in seen_folder_names:
+                    continue
+
+                real_dir = entry.resolve() if entry.is_symlink() else entry
+                if not safe_is_dir(real_dir):
+                    continue
+                if not (safe_is_file(real_dir / "CSXS" / "manifest.xml") or safe_is_file(real_dir / "manifest.json")):
+                    continue
+
+                pmeta = parse_extension_panel_metadata(real_dir)
+                bid_low = pmeta["bundle_id"].lower()
+                if bid_low in EXCLUDED_EXTENSION_IDS or any(bid_low.startswith(pref) for pref in EXCLUDED_EXTENSION_PREFIXES):
+                    continue
+
+                try:
+                    fp, total_size, _ = compute_bundle_fingerprint(real_dir)
+                    menu_name = pmeta["menu_name"] or fname
+                    ver = pmeta["version"]
+                    items.append(
+                        {
+                            "key": f"{scope}/{fname}",
+                            "rel_path": fname,
+                            "scope": scope,
+                            "name": menu_name,
+                            "folder_name": fname,
+                            "label": f"{menu_name} (v{ver})" if ver else menu_name,
+                            "abs_path": str(real_dir),
+                            "is_bundle_dir": True,
+                            "size": total_size,
+                            "fingerprint": fp,
+                            "bundle_id": pmeta["bundle_id"],
+                            "version": ver,
+                            "requires_installer": False,
+                            "portable_migratable": True,
+                        }
+                    )
+                    seen_folder_names.add(low)
+                except OSError:
+                    continue
+
+        items.sort(key=lambda x: x["name"].lower())
+        return items
+
     def build_full_manifest(self, active_prproj: Optional[Path] = None) -> Dict[str, Any]:
-        """호스트 또는 로컬 맥의 5대 프리미어 작업 환경 전체 매니페스트 생성."""
+        """호스트 또는 로컬 맥의 6대 프리미어 작업 환경 전체 매니페스트 생성."""
         fonts = self.scan_fonts()
         mogrts = self.scan_mogrts()
         luts = self.scan_luts()
         presets = self.scan_presets()
+        extensions = self.scan_extensions()
         plugins = self.scan_plugins()
 
         project_req = inspect_prproj_requirements(active_prproj) if active_prproj else None
@@ -595,6 +729,7 @@ class EnvironmentMigrator:
                 "mogrts": len(mogrts),
                 "luts": len(luts),
                 "presets": len(presets),
+                "extensions": len(extensions),
                 "plugins": len(plugins),
             },
             "categories": {
@@ -602,6 +737,7 @@ class EnvironmentMigrator:
                 "mogrts": mogrts,
                 "luts": luts,
                 "presets": presets,
+                "extensions": extensions,
                 "plugins": plugins,
             },
             "project_requirements": project_req,
@@ -625,6 +761,7 @@ class EnvironmentMigrator:
                 "mogrts": [],
                 "luts": [],
                 "presets": [],
+                "extensions": [],
                 "plugins": [],
             },
         }
@@ -701,7 +838,34 @@ class EnvironmentMigrator:
                     }
                 )
 
-        # 5) 서드파티 플러그인 비교
+        # 5) Premiere Pro 확장 패널 (CEP · UXP) 비교 (폴더명 및 파일 지문 정밀 대조)
+        local_ext_map = {
+            (x.get("folder_name") or x["rel_path"]).lower(): x for x in local_cats.get("extensions", [])
+        }
+        for h_ext in host_cats.get("extensions", []):
+            fk = (h_ext.get("folder_name") or h_ext["rel_path"]).lower()
+            l_ext = local_ext_map.get(fk)
+            if l_ext is None:
+                report["diff"]["extensions"].append(
+                    {
+                        **h_ext,
+                        "status": "missing",
+                        "action": "auto_bundle_copy",
+                    }
+                )
+            elif l_ext.get("fingerprint") != h_ext.get("fingerprint") or (
+                h_ext.get("version") and l_ext.get("version") != h_ext.get("version")
+            ):
+                report["diff"]["extensions"].append(
+                    {
+                        **h_ext,
+                        "local_version": l_ext.get("version", ""),
+                        "status": "outdated",
+                        "action": "auto_bundle_copy",
+                    }
+                )
+
+        # 6) 서드파티 플러그인 비교
         local_plugin_map = {x["name"].lower(): x for x in local_cats.get("plugins", [])}
         for h_plug in host_cats.get("plugins", []):
             l_plug = local_plugin_map.get(h_plug["name"].lower())
@@ -713,7 +877,9 @@ class EnvironmentMigrator:
                         "action": "auto_bundle_copy" if h_plug.get("portable_migratable") else "manual_installer_required",
                     }
                 )
-            elif h_plug.get("version") and l_plug.get("version") and h_plug["version"] != l_plug["version"]:
+            elif (h_plug.get("version") and l_plug.get("version") and h_plug["version"] != l_plug["version"]) or (
+                h_plug.get("portable_migratable") and l_plug.get("fingerprint") != h_plug.get("fingerprint")
+            ):
                 report["diff"]["plugins"].append(
                     {
                         **h_plug,
@@ -723,7 +889,7 @@ class EnvironmentMigrator:
                     }
                 )
 
-        for cat in ("fonts", "mogrts", "luts", "presets", "plugins"):
+        for cat in ("fonts", "mogrts", "luts", "presets", "extensions", "plugins"):
             total_host = len(host_cats.get(cat, []))
             diff_items = report["diff"][cat]
             manual_cnt = sum(1 for d in diff_items if "manual" in d.get("action", ""))
@@ -796,6 +962,30 @@ class EnvironmentMigrator:
                     ame_dir = self.home / "Documents" / "Adobe" / "Adobe Media Encoder" / ver / "Presets"
                 return ame_dir / rel_path
 
+        if category == "extensions":
+            scope = item.get("scope", "")
+            folder_name = Path(rel_path).name
+            if "uxp" in scope:
+                return (
+                    self.home
+                    / "Library"
+                    / "Application Support"
+                    / "Adobe"
+                    / "UXP"
+                    / "Plugins"
+                    / "External"
+                    / folder_name
+                )
+            return (
+                self.home
+                / "Library"
+                / "Application Support"
+                / "Adobe"
+                / "CEP"
+                / "extensions"
+                / folder_name
+            )
+
         if category == "plugins":
             scope = item.get("scope", "")
             if "vst3" in scope:
@@ -841,7 +1031,9 @@ class EnvironmentMigrator:
             host_manifest = json.loads(resp.read().decode("utf-8"))
 
         diff_report = self.compare_with_host(host_manifest)
-        cats = selected_categories or ["fonts", "mogrts", "luts", "presets", "plugins"]
+        cats = selected_categories or ["fonts", "mogrts", "luts", "presets", "extensions", "plugins"]
+        if "extensions" in cats:
+            ensure_cep_player_debug_mode()
 
         tasks: List[Tuple[str, Dict[str, Any]]] = []
         manual_warnings: List[Dict[str, Any]] = []
@@ -897,12 +1089,43 @@ class EnvironmentMigrator:
 
                     if is_zip_bundle:
                         if target_path.exists():
-                            if target_path.is_dir():
+                            if target_path.is_dir() and not target_path.is_symlink():
                                 shutil.rmtree(target_path)
                             else:
                                 target_path.unlink()
                         with zipfile.ZipFile(tmp_file, "r") as zf:
                             zf.extractall(target_path)
+                            # ZIP 압축 해제 시 손실되는 UNIX 실행 권한(예: HS Face Split의 bin/hs-face-track) 완벽 복원
+                            for zinfo in zf.infolist():
+                                if zinfo.is_dir():
+                                    continue
+                                ext_f = target_path / zinfo.filename
+                                if not ext_f.exists():
+                                    continue
+                                unix_mode = (zinfo.external_attr >> 16) & 0o777
+                                rel_parts = Path(zinfo.filename).parts
+                                is_exec_path = (
+                                    "bin" in rel_parts
+                                    or "MacOS" in rel_parts
+                                    or ext_f.suffix.lower() in {".sh", ".command", ".tool"}
+                                )
+                                if is_exec_path:
+                                    unix_mode = max(unix_mode, 0o755) | 0o111
+                                if unix_mode > 0:
+                                    try:
+                                        os.chmod(ext_f, unix_mode)
+                                    except OSError:
+                                        pass
+                        try:
+                            subprocess.run(
+                                ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(target_path)],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=6,
+                                check=False,
+                            )
+                        except Exception:
+                            pass
                         tmp_file.unlink(missing_ok=True)
                     else:
                         tmp_file.replace(target_path)
@@ -966,13 +1189,27 @@ class EnvironmentMigrator:
 
 
 def pack_bundle_to_temp_zip(bundle_dir: Path, scratch_dir: Path) -> Path:
-    """플러그인 번들 디렉토리를 스트리밍 전송하기 위해 임시 ZIP 파일로 패키징."""
+    """확장 패널·플러그인 번들 디렉토리를 심볼릭 링크 추적 및 UNIX 실행 권한(0755 등) 보존 상태로 임시 ZIP 패키징."""
     scratch_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = scratch_dir / f"bundle_{hashlib.md5(str(bundle_dir).encode()).hexdigest()[:10]}.zip"
+    real_dir = bundle_dir.resolve() if bundle_dir.is_symlink() else bundle_dir
+    zip_path = scratch_dir / f"bundle_{hashlib.md5(f'{real_dir}:{time.time_ns()}'.encode()).hexdigest()[:14]}.zip"
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        for root, _, files in os.walk(bundle_dir):
+        for root, _, files in os.walk(real_dir, followlinks=True):
             for fname in files:
+                if fname == ".DS_Store":
+                    continue
                 fpath = Path(root) / fname
-                rel = fpath.relative_to(bundle_dir).as_posix()
-                zf.write(fpath, arcname=rel)
+                if not safe_is_file(fpath):
+                    continue
+                rel = fpath.relative_to(real_dir).as_posix()
+                try:
+                    st = fpath.stat()
+                    dt = time.localtime(max(315532800, int(st.st_mtime)))[:6]
+                    zi = zipfile.ZipInfo(filename=rel, date_time=dt)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    mode = stat.S_IMODE(st.st_mode) or 0o644
+                    zi.external_attr = ((stat.S_IFREG | mode) & 0xFFFF) << 16
+                    zf.writestr(zi, fpath.read_bytes())
+                except OSError:
+                    continue
     return zip_path

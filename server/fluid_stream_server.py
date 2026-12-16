@@ -37,7 +37,7 @@ IDR_SLOT_BYTES = 393216  # 384 KB (키프레임 가상 슬롯)
 P_SLOT_BYTES = 131072  # 128 KB (P-프레임 가상 슬롯)
 FULL_GOP_SLOT_BYTES = IDR_SLOT_BYTES + (GOP_FRAMES - 1) * P_SLOT_BYTES
 
-PASSTHROUGH_MAX_BYTES = 32 * 1024 * 1024  # 32MB 이하 경량 클립은 무변환 직결
+PASSTHROUGH_MAX_BYTES = 1536 * 1024  # 1.5MB 이하 극소형 파일만 무변환 직결 (3~30MB PD AI 인서트 영상 전량 Fluid 경량화!)
 FLUID_WAV_MIN_BYTES = 4 * 1024 * 1024  # 4MB 이상 WAV 마이크·보이스 트랙은 고효율 Fluid AAC 스트리밍 적용
 AUDIO_SEG_SECONDS = 16  # 16.0초 단위 고효율 오디오 코덱 패킷 (왕복 지터 0% · 로컬 RAM 즉시 재생)
 ALPHA_VIDEO_FOURCCS = {b"ap4h", b"ap4x", b"png ", b"rle ", b"qdrw", b"tiff"}
@@ -558,7 +558,7 @@ def inspect_and_plan_virtual_mov(
 
     duration_sec = (mdhd_duration / mdhd_timescale) if mdhd_timescale > 0 else (total_frames / 29.97)
     est_mbps = (file_size * 8.0 / max(1.0, duration_sec)) / 1_000_000.0
-    if est_mbps < 6.5:
+    if est_mbps < 1.8:
         return {
             "mode": "passthrough",
             "orig_size": file_size,
@@ -847,7 +847,7 @@ class FluidStreamHostEngine:
         self.state_dir = state_dir
         self.gop_cache_dir = self.state_dir / "host_fluid_cache"
         self.gop_cache_dir.mkdir(parents=True, exist_ok=True)
-        self.plan_disk_dir = self.state_dir / "host_plan_cache_v34"
+        self.plan_disk_dir = self.state_dir / "host_plan_cache_v35"
         self.plan_disk_dir.mkdir(parents=True, exist_ok=True)
         self.engine_bin = engine_bin
         self.workers = [FluidHardwareWorker(engine_bin) for _ in range(max(1, worker_count))]
@@ -878,7 +878,14 @@ class FluidStreamHostEngine:
         self.current_auto_tier: str = "high"
         self.total_gops_encoded: int = 0
         self.total_gops_cached: int = 0
+        self.last_active_fluid_ts: float = 0.0
         self.recent_history: Deque[Dict[str, Any]] = collections.deque(maxlen=20)
+
+    def mark_fluid_activity(self) -> None:
+        self.last_active_fluid_ts = time.time()
+
+    def is_fluid_playback_active(self, window_sec: float = 2.5) -> bool:
+        return (time.time() - self.last_active_fluid_ts) <= window_sec
 
     def _pick_worker(self, affinity_key: str = "") -> FluidHardwareWorker:
         # 동일 영상 파일은 동일 워커로 라우팅하여 Warm AVAssetReader 연속 스트리밍 적중률 극대화!
@@ -951,6 +958,7 @@ class FluidStreamHostEngine:
                 "inflight_jobs": self.inflight_count,
                 "total_gops_encoded": self.total_gops_encoded,
                 "total_gops_cached": self.total_gops_cached,
+                "recent_history": list(self.recent_history),
             }
 
     def get_canonical_sps_pps(self, width: int, height: int, fps: float) -> Tuple[bytes, bytes]:
@@ -1181,6 +1189,7 @@ class FluidStreamHostEngine:
         - 이미 캐시된 GOP는 0.1ms 내 디스크에서 즉시 반환.
         - 미캐시 GOP는 실시간 부하 감지 하이브리드 비트레이트로 즉석 하드웨어 인코딩하여 반환.
         """
+        self.mark_fluid_activity()
         plan = self.get_virtual_plan(file_path)
         if plan["mode"] != "fluid_jit":
             raise ValueError("해당 파일은 패스스루 대상입니다.")
@@ -1241,8 +1250,9 @@ class FluidStreamHostEngine:
             start_ts = start_frame * plan["frame_dur"]
             tmp_out = self.gop_cache_dir / f".tmp_{file_hash}_{gop_index}_{threading.get_ident()}.hsgp"
 
-            # 포그라운드 재생과 선행 프리페치가 반드시 동일 워커의 열린 Warm AVAssetReader 스트림을 공유하도록 파일 기준 라우팅 고정!
-            worker = self._pick_worker(affinity_key=str(file_path))
+            # Premiere의 파일 앞단(gop < 10, 0~5초) 미디어 오픈 프로브와 본편 타임라인 컷이 서로 다른 워커에서 병렬 실행되도록 분리!
+            lane = "probe" if gop_index < 10 else "main"
+            worker = self._pick_worker(affinity_key=f"{file_path}#{lane}")
             res = worker.request(
                 {
                     "cmd": "gop",
@@ -1334,6 +1344,7 @@ class FluidStreamHostEngine:
         seg_index: int,
         client_policy: str = "",
     ) -> Tuple[bytes, Dict[str, Any]]:
+        self.mark_fluid_activity()
         wp = self.get_wav_plan(file_path)
         if wp.get("mode") != "fluid_audio":
             raise ValueError("해당 WAV는 패스스루 대상입니다.")
@@ -1411,6 +1422,7 @@ class FluidStreamHostEngine:
         seg_index: int,
         client_policy: str = "",
     ) -> Tuple[bytes, Dict[str, Any]]:
+        self.mark_fluid_activity()
         plan = self.get_virtual_plan(file_path)
         ap = plan.get("aux_pcm")
         if not ap:

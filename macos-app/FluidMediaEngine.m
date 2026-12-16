@@ -276,7 +276,7 @@ static NSDictionary *extractCanonicalSPSAndPPS(int32_t width, int32_t height, do
 
 static NSMutableDictionary<NSString *, AVURLAsset *> *gAssetCache = nil;
 static NSMutableArray<NSString *> *gAssetLRU = nil;
-static NSMutableDictionary<NSString *, WarmReaderStream *> *gReaderCache = nil;
+static NSMutableArray<WarmReaderStream *> *gReaderStreams = nil;
 static int64_t gPtsMonotonicCounter = 1000;
 
 static AVURLAsset *getCachedAsset(NSString *path) {
@@ -314,59 +314,89 @@ static WarmReaderStream *acquireReaderForSegment(
     int32_t height,
     BOOL *reusedOut
 ) {
-    if (!gReaderCache) gReaderCache = [NSMutableDictionary dictionary];
-
-    // Evict idle readers older than 25s or excess > 28 streams (14캠 멀티캠 동시 Warm 리더 유지)
+    if (!gReaderStreams) gReaderStreams = [NSMutableArray array];
     double now = monotonicMs();
-    if (gReaderCache.count > 28) {
-        NSArray<NSString *> *keys = [gReaderCache allKeys];
-        for (NSString *k in keys) {
-            WarmReaderStream *ws = gReaderCache[k];
-            if ((now - ws.lastUsedMs) > 25000.0) {
-                [ws cancel];
-                [gReaderCache removeObjectForKey:k];
-            }
+    int64_t tol = (frameDur / 2 + 2);
+
+    // 1) 만료(25초 유휴) 또는 종료된 리더 정리
+    for (NSInteger idx = (NSInteger)gReaderStreams.count - 1; idx >= 0; idx--) {
+        WarmReaderStream *ws = gReaderStreams[(NSUInteger)idx];
+        if (!ws.reader || ws.reader.status != AVAssetReaderStatusReading || (now - ws.lastUsedMs) > 25000.0) {
+            [ws cancel];
+            [gReaderStreams removeObjectAtIndex:(NSUInteger)idx];
         }
     }
 
-    WarmReaderStream *existing = gReaderCache[path];
-    if (existing &&
-        existing.reader &&
-        existing.reader.status == AVAssetReaderStatusReading &&
-        existing.timescale == timescale &&
-        existing.width == width &&
-        existing.height == height) {
-        int64_t deltaTs = startTs - existing.nextExpectedTs;
-        int64_t tol = (frameDur / 2 + 2);
+    // 2) 동일 파일의 다중 타임코드 리더 중 정확히 이어지거나 근거리(<=45프레임) 드레인 가능한 리더 탐색
+    //    (앞단 1.5s 프로브 리더와 53분 지점 본편 컷 리더, 혹은 점프컷 리더들이 서로를 파괴하지 않도록 공존 허용!)
+    WarmReaderStream *exactMatch = nil;
+    WarmReaderStream *drainMatch = nil;
+    int64_t bestDrainDelta = INT64_MAX;
+    NSMutableArray<WarmReaderStream *> *samePathReaders = [NSMutableArray array];
+
+    for (WarmReaderStream *ws in gReaderStreams) {
+        if (![ws.path isEqualToString:path] || ws.timescale != timescale || ws.width != width || ws.height != height) {
+            continue;
+        }
+        [samePathReaders addObject:ws];
+        int64_t deltaTs = startTs - ws.nextExpectedTs;
         if (llabs(deltaTs) <= tol) {
-            existing.lastUsedMs = now;
-            if (reusedOut) *reusedOut = YES;
-            return existing;
+            exactMatch = ws;
+            break;
         }
-        // 전방 1~45프레임(1.5초) 이내 근거리 스킵이면 SMB NAS 재시크(380ms) 대신 열린 리더에서 고속 드레인(~25ms)!
-        if (deltaTs > tol && frameDur > 0 && deltaTs <= (frameDur * 45 + tol)) {
-            int32_t skipCount = (int32_t)((deltaTs + (frameDur / 2)) / frameDur);
-            BOOL drainedOK = YES;
-            for (int32_t s = 0; s < skipCount; s++) {
-                CMSampleBufferRef dropBuf = [existing.output copyNextSampleBuffer];
-                if (!dropBuf) {
-                    drainedOK = NO;
-                    break;
-                }
-                CFRelease(dropBuf);
-            }
-            if (drainedOK && existing.reader.status == AVAssetReaderStatusReading) {
-                existing.nextExpectedTs += (int64_t)skipCount * frameDur;
-                existing.lastUsedMs = now;
-                if (reusedOut) *reusedOut = YES;
-                return existing;
-            }
+        if (deltaTs > tol && frameDur > 0 && deltaTs <= (frameDur * 45 + tol) && deltaTs < bestDrainDelta) {
+            bestDrainDelta = deltaTs;
+            drainMatch = ws;
         }
     }
 
-    if (existing) {
-        [existing cancel];
-        [gReaderCache removeObjectForKey:path];
+    if (exactMatch) {
+        exactMatch.lastUsedMs = now;
+        if (reusedOut) *reusedOut = YES;
+        return exactMatch;
+    }
+
+    if (drainMatch) {
+        int32_t skipCount = (int32_t)((bestDrainDelta + (frameDur / 2)) / frameDur);
+        BOOL drainedOK = YES;
+        for (int32_t s = 0; s < skipCount; s++) {
+            CMSampleBufferRef dropBuf = [drainMatch.output copyNextSampleBuffer];
+            if (!dropBuf) {
+                drainedOK = NO;
+                break;
+            }
+            CFRelease(dropBuf);
+        }
+        if (drainedOK && drainMatch.reader.status == AVAssetReaderStatusReading) {
+            drainMatch.nextExpectedTs += (int64_t)skipCount * frameDur;
+            drainMatch.lastUsedMs = now;
+            if (reusedOut) *reusedOut = YES;
+            return drainMatch;
+        }
+        [drainMatch cancel];
+        [gReaderStreams removeObjectIdenticalTo:drainMatch];
+        [samePathReaders removeObjectIdenticalTo:drainMatch];
+    }
+
+    // 동일 파일에 이미 3개 이상의 타임코드 리더가 열려 있으면 그중 가장 오래된 슬롯만 회수
+    while (samePathReaders.count >= 3) {
+        WarmReaderStream *oldestSame = samePathReaders.firstObject;
+        for (WarmReaderStream *cand in samePathReaders) {
+            if (cand.lastUsedMs < oldestSame.lastUsedMs) oldestSame = cand;
+        }
+        [oldestSame cancel];
+        [gReaderStreams removeObjectIdenticalTo:oldestSame];
+        [samePathReaders removeObjectIdenticalTo:oldestSame];
+    }
+
+    // 워커 전체 리더 풀 상한(32개) 유지
+    while (gReaderStreams.count >= 32) {
+        WarmReaderStream *oldestAll = gReaderStreams.firstObject;
+        for (WarmReaderStream *cand in gReaderStreams) {
+            if (cand.lastUsedMs < oldestAll.lastUsedMs) oldestAll = cand;
+        }
+        [oldestAll cancel];
+        [gReaderStreams removeObjectIdenticalTo:oldestAll];
     }
 
     AVURLAsset *asset = getCachedAsset(path);
@@ -404,7 +434,7 @@ static WarmReaderStream *acquireReaderForSegment(
     ws.width = width;
     ws.height = height;
     ws.lastUsedMs = now;
-    gReaderCache[path] = ws;
+    [gReaderStreams addObject:ws];
     if (reusedOut) *reusedOut = NO;
     return ws;
 }
@@ -444,7 +474,7 @@ static NSDictionary *encodeGOPSegment(NSDictionary *req) {
         CMSampleBufferRef sample = [ws.output copyNextSampleBuffer];
         if (!sample) {
             [ws cancel];
-            [gReaderCache removeObjectForKey:path];
+            [gReaderStreams removeObjectIdenticalTo:ws];
             break;
         }
         CVImageBufferRef img = CMSampleBufferGetImageBuffer(sample);

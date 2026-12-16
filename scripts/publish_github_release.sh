@@ -71,10 +71,11 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — Fluid 고효율 실시간 오디오 코덱 스트리밍 탑재 (오디오 언더런 멈춤 해결)\n\n"
-    "- **멀티트랙 WAV 및 카메라 내장 PCM(sowt) 실시간 고효율 오디오 코덱 스트리밍:** `AudioToolbox` HE-AAC/AAC-LC 기반으로 24-bit WAV 및 비압축 MOV 오디오 전송량 **20~24배 경량화**\n"
-    "- **16초 오디오 세그먼트 + 32초 로컬 RAM 선행 디코딩 버퍼:** Premiere 오디오 마스터 클럭의 실시간 네트워크 대기 횟수를 `0회`로 제거하여 다중 트랙 재생 멈춤 해소\n"
-    "- **0 samples 위상 오차 보장 및 BWF 타임코드(`bext`/`iXML`) 100% 원형 보존**"
+    f"## HS Premiere Bridge {tag} — 프리미어 확장 패널(CEP·UXP) 동기화 및 가편집 실시간 재생 4대 최적화\n\n"
+    "- **프리미어 확장 패널(CEP·UXP) 환경 동기화 추가:** 호스트 Premiere Pro의 `창 > 확장 기능` 패널(`HS Color Import`, `HS Face Split`, `HS Zoom` 등) 및 내장 실행 바이너리 권한(`0755`) 자동 복제·활성화\n"
+    "- **비-Fluid 대용량 원본(`.MTS` 79.8GB 등) 백그라운드 스캔 QoS:** 실시간 재생 중 `.MTS` 백그라운드 오디오 컨포밍이 Tailscale 대역폭(50~80Mbps)을 포화시키지 않도록 자동 트래픽 셰이핑 적용\n"
+    "- **PD 인서트 영상 전량 Fluid 경량화:** 1.5MB 초과 / 1.8Mbps 이상 모든 인서트 `.mp4`/`.mov` 클립에 Fluid 실시간 스트리밍 적용\n"
+    "- **새 카메라 첫 컷 워커 분리 & 다중 타임코드 리더 공존 & 단일 순차 프리페치 체인:** 앞단 초기화 프로브와 본편 타임코드 충돌 및 프리페치 역순 도착에 의한 역방향 재시크 제거"
 )
 
 try:

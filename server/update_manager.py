@@ -26,13 +26,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.4.0"
-APP_BUILD = 340
+APP_VERSION = "3.5.0"
+APP_BUILD = 350
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "Fluid 고효율 실시간 오디오 스트리밍 코덱(AudioToolbox HE-AAC/AAC-LC) 탑재: "
-    "14트랙 24-bit WAV(28.2GB) 및 ENG 카메라 내장 비압축 PCM(sowt, 파일당 2.7GB) 전송량을 20~24배 압축하고 "
-    "16초 블록 + 32초 로컬 RAM 선행 버퍼링으로 Premiere 오디오 클럭 언더런 및 플레이헤드 멈춤 원천 제거"
+    "프리미어 확장 패널(CEP·UXP: HS Color Import, HS Face Split, HS Zoom 등) 원클릭 환경 동기화 지원 및 "
+    "가편집 컷 전환 4대 스트리밍 병목(.MTS 백그라운드 대역폭 폭주 방지 QoS, 인서트 영상 전량 Fluid화, "
+    "프로브·본편 워커 분리, 역방향 시크 없는 순차 프리페치 체인) 일괄 개선"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 

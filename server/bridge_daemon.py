@@ -66,11 +66,33 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.4.0"
+DAEMON_VERSION = "3.5.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
-BRIDGE_HTTP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridge/3.0"
+ALREADY_COMPRESSED_RAW_EXTS = {
+    ".mts",
+    ".m2ts",
+    ".mp4",
+    ".m4v",
+    ".mov",
+    ".mxf",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".mp3",
+    ".aac",
+    ".m4a",
+    ".flac",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".zip",
+    ".dmg",
+    ".mogrt",
+    ".prproj",
+}
+BRIDGE_HTTP_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridge/3.5"
 
 
 # ==================== 유틸리티 & 호스트 보안 파일시스템 ====================
@@ -541,6 +563,68 @@ def list_host_directory(dir_path_str: str, search_query: str = "") -> Dict[str, 
 # ==================== 데몬 전역 상태 ====================
 
 
+class RawStreamQoSShaper:
+    """
+    Premiere Pro가 비-Fluid 대용량 원본(.MTS 79.8GB 등)에 대해 백그라운드 오디오 컨포밍(.cfa/.pek) 전수 스캔을 수행할 때
+    Tailscale/WAN 파이프를 50~80Mbps로 풀포화시켜 실시간 Fluid 영상·오디오 재생 패킷에 지터(Bufferbloat)를 유발하는 현상을 차단한다.
+    - 소형 파일(<= 24MB) 및 임의 시크 직후 첫 8MB 버스트(실제 타임라인에서 cam02 컷 재생 시)는 지연 0ms 무제한 통과!
+    - 8MB 이상 연속 순차 스캔 중이면서 동시에 최근 2.5초 내 실시간 Fluid 재생이 활성화되어 있을 때만 백그라운드 스캔을 ~3Mbps(384KB/s)로 자동 페이싱하고,
+      재생 일시정지 시 즉시 풀스피드로 복귀한다.
+    """
+
+    BULK_FILE_MIN_BYTES = 24 * 1024 * 1024
+    BURST_EXEMPT_BYTES = 8 * 1024 * 1024
+    PACED_BYTES_PER_SEC = 384 * 1024.0
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        # path -> [last_end_offset, sequential_bytes, updated_at]
+        self._streams: Dict[str, List[float]] = {}
+        self._next_free_slot_ts: float = 0.0
+
+    def pace_if_background_bulk(
+        self,
+        file_path: str,
+        file_size: int,
+        range_start: int,
+        range_len: int,
+        is_fluid_active_fn: Any,
+    ) -> None:
+        if file_size < self.BULK_FILE_MIN_BYTES or range_len <= 0:
+            return
+
+        now = time.time()
+        fluid_active = bool(is_fluid_active_fn(2.5))
+        is_bulk_seq = False
+        wait_sec = 0.0
+        with self._lock:
+            st = self._streams.get(file_path)
+            if st is None or (now - st[2]) > 5.0 or abs(range_start - st[0]) > 1048576:
+                seq_bytes = float(range_len)
+            else:
+                seq_bytes = st[1] + float(range_len)
+            self._streams[file_path] = [float(range_start + range_len), seq_bytes, now]
+            if len(self._streams) > 256:
+                cutoff = now - 30.0
+                self._streams = {k: v for k, v in self._streams.items() if v[2] >= cutoff}
+            if fluid_active and seq_bytes > self.BURST_EXEMPT_BYTES:
+                is_bulk_seq = True
+                slot_dur = float(range_len) / self.PACED_BYTES_PER_SEC
+                base_ts = max(now, self._next_free_slot_ts)
+                # 과도한 TCP 타임아웃 방지를 위해 최대 대기 시간을 1.6초 이내로 캡핑
+                target_ts = min(now + 1.6, base_ts + slot_dur)
+                self._next_free_slot_ts = target_ts
+                wait_sec = max(0.0, target_ts - now)
+
+        if is_bulk_seq and wait_sec > 0.005:
+            deadline = time.time() + wait_sec
+            while True:
+                rem = deadline - time.time()
+                if rem <= 0 or not is_fluid_active_fn(2.5):
+                    break
+                time.sleep(min(0.12, rem))
+
+
 class BridgeState:
     def __init__(self, mode: str, port: int, token: str = "", state_dir: Optional[Path] = None):
         self.mode = mode
@@ -562,6 +646,7 @@ class BridgeState:
         )
         self.virtual_drive = VirtualDriveManager(self.state_dir)
         self.updater = UpdateManager(self.state_dir)
+        self.raw_qos = RawStreamQoSShaper()
 
         self.settings: Dict[str, Any] = self._load_json(
             self.settings_file,
@@ -956,12 +1041,12 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 if self.state.mode == "host":
                     env_counts = self.state.get_cached_env_manifest(max_age_sec=60.0).get(
                         "counts",
-                        {"fonts": 0, "mogrts": 0, "luts": 0, "presets": 0, "plugins": 0},
+                        {"fonts": 0, "mogrts": 0, "luts": 0, "presets": 0, "extensions": 0, "plugins": 0},
                     )
                     nets_now = detect_network_addresses()
                     ts_now = detect_tailscale_state(nets_now["tailscale_ips"])
                 else:
-                    env_counts = {"fonts": 0, "mogrts": 0, "luts": 0, "presets": 0, "plugins": 0}
+                    env_counts = {"fonts": 0, "mogrts": 0, "luts": 0, "presets": 0, "extensions": 0, "plugins": 0}
                     nets_now = {"tailscale_ips": [], "lan_ips": []}
                     ts_now = None
 
@@ -1185,27 +1270,39 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "파일을 찾을 수 없거나 허용되지 않은 경로입니다."}, status=404)
                     return
                 range_hdr = self.headers.get("Range")
-                if use_z and range_hdr and range_hdr.startswith("bytes="):
+                if range_hdr and range_hdr.startswith("bytes="):
                     m = re.match(r"bytes=(\d+)-(\d+)", range_hdr)
                     if m:
                         f_sz = found.stat().st_size
                         r_s = int(m.group(1))
                         r_e = min(f_sz - 1, int(m.group(2)))
                         r_len = r_e - r_s + 1
-                        if 0 <= r_s <= r_e < f_sz and 1024 <= r_len <= 2 * 1024 * 1024:
-                            with found.open("rb") as rf:
-                                rf.seek(r_s)
-                                slice_raw = rf.read(r_len)
-                            comp = zlib.compress(slice_raw, level=1)
-                            if len(comp) < len(slice_raw):
-                                self._send_bytes(
-                                    comp,
-                                    extra_headers={
-                                        "X-Bridge-Codec": "zlib",
-                                        "X-Raw-Length": str(len(slice_raw)),
-                                    },
-                                )
-                                return
+                        if 0 <= r_s <= r_e < f_sz:
+                            self.state.raw_qos.pace_if_background_bulk(
+                                file_path=str(found),
+                                file_size=f_sz,
+                                range_start=r_s,
+                                range_len=r_len,
+                                is_fluid_active_fn=self.state.fluid_host.is_fluid_playback_active,
+                            )
+                            if (
+                                use_z
+                                and 1024 <= r_len <= 2 * 1024 * 1024
+                                and found.suffix.lower() not in ALREADY_COMPRESSED_RAW_EXTS
+                            ):
+                                with found.open("rb") as rf:
+                                    rf.seek(r_s)
+                                    slice_raw = rf.read(r_len)
+                                comp = zlib.compress(slice_raw, level=1)
+                                if len(comp) < len(slice_raw):
+                                    self._send_bytes(
+                                        comp,
+                                        extra_headers={
+                                            "X-Bridge-Codec": "zlib",
+                                            "X-Raw-Length": str(len(slice_raw)),
+                                        },
+                                    )
+                                    return
                 self._stream_file(found)
                 return
 

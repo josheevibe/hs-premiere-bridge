@@ -17,7 +17,7 @@
 
   var HOST_DAEMON_URL = "http://127.0.0.1:19765";
   var REMOTE_AGENT_URL = "http://127.0.0.1:19766";
-  var EXPECTED_DAEMON_VER = "3.4.0";
+  var EXPECTED_DAEMON_VER = "3.5.0";
 
   var TIER_LABELS = {
     high: "고화질 (4.5 Mbps)",
@@ -1236,7 +1236,7 @@
 
   function getSelectedEnvCategories() {
     var cats = [];
-    ["fonts", "mogrts", "luts", "presets", "plugins"].forEach(function (k) {
+    ["fonts", "mogrts", "luts", "presets", "extensions", "plugins"].forEach(function (k) {
       var el = document.getElementById("chk_" + k);
       if (el && el.checked) cats.push(k);
     });
@@ -1248,7 +1248,7 @@
     var diffBox = document.getElementById("envDiffBox");
     var warnBox = document.getElementById("envPluginWarnBox");
     state.envBusy = true;
-    setProgress(true, "호스트 5대 작업 환경과 비교하고 있습니다...", 35);
+    setProgress(true, "호스트 작업 환경과 비교하고 있습니다...", 35);
     try {
       var remoteBase = await ensureLocalDaemon("remote");
       var res = await api(remoteBase, "/api/remote/env-compare", {
@@ -1264,6 +1264,7 @@
         mogrts: "자막 템플릿 (.mogrt)",
         luts: "색보정 LUT",
         presets: "프리셋 및 단축키",
+        extensions: "프리미어 확장 패널",
         plugins: "외부 플러그인"
       };
       var lines = Object.keys(labels).map(function (k) {

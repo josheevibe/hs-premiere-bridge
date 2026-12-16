@@ -1096,7 +1096,7 @@
 
         <div class="grid-2">
           <button id="btnCompareEnv" class="btn-secondary" onclick="UI.compareEnv()">호스트 환경과 비교</button>
-          <button id="btnRunEnvSync" class="btn-primary" onclick="UI.migrateEnv()">선택 항목 동기화 (5개 분류)</button>
+          <button id="btnRunEnvSync" class="btn-primary" onclick="UI.migrateEnv()">선택 항목 동기화 (6개 분류)</button>
         </div>
       </div>
     </section>
@@ -1107,7 +1107,7 @@
         <span id="statusPluginState" style="flex-shrink:0;">프리미어 확장: 확인 중</span>
       </div>
       <div class="row" style="gap:8px;flex-shrink:0;">
-        <span id="statusAppVer" class="mono">v3.4.0</span>
+        <span id="statusAppVer" class="mono">v3.5.0</span>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.checkForUpdatesManual()">업데이트 확인</button>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.openUpdateSettingsModal(this)">업데이트 설정</button>
         <span id="statusPortInfo">로컬 포트 <span class="mono">19765</span></span>
@@ -1204,13 +1204,14 @@
 
   const HOST_LOCAL = "http://127.0.0.1:19765";
   const REMOTE_LOCAL = "http://127.0.0.1:19766";
-  const EXPECTED_VER = "3.2.0";
+  const EXPECTED_VER = "3.5.0";
 
   const ENV_CATEGORIES = [
     { key: "fonts", title: "설치된 폰트", desc: "사용자 및 공용 서체를 ~/Library/Fonts에 복제합니다." },
     { key: "mogrts", title: "자막 및 모션 템플릿 (.mogrt)", desc: "Premiere Pro 로컬 모션 그래픽 템플릿을 동기화합니다." },
     { key: "luts", title: "색보정 필터 (Lumetri LUT)", desc: "Technical 및 Creative 커스텀 LUT 파일을 복제합니다." },
     { key: "presets", title: "이펙트 프리셋 및 단축키", desc: "기존 설정을 백업한 뒤 프리셋(.prfpset)과 단축키(.kys)를 맞춥니다." },
+    { key: "extensions", title: "프리미어 확장 패널 (CEP · UXP)", desc: "창 > 확장 기능에 등록된 패널(HS Color Import, HS Face Split, HS Zoom 등)을 복제합니다." },
     { key: "plugins", title: "외부 비디오·오디오 플러그인", desc: "버전을 점검하고 포터블 플러그인 번들을 복사합니다." }
   ];
 
@@ -1231,7 +1232,7 @@
     fluidTelemetry: {},
     hostEnvCounts: {},
     envDiffSummary: null,
-    selectedEnvCats: new Set(["fonts", "mogrts", "luts", "presets", "plugins"]),
+    selectedEnvCats: new Set(["fonts", "mogrts", "luts", "presets", "extensions", "plugins"]),
     currentBrowsePath: localStorage.getItem("hs.currentBrowsePath") || "",
     parentBrowsePath: "",
     fsEntries: [],
@@ -1241,7 +1242,7 @@
     envSyncRunning: false,
     lastSharedSessionTs: 0,
     premiereLiveOnline: false,
-    appVersion: "3.2.0",
+    appVersion: "3.5.0",
     updateInfo: null,
     updateDismissedVer: "",
     updateRunning: false,
@@ -2318,7 +2319,7 @@
         const summaryTitle = instCnt > 0
           ? "동기화 완료 · 총 " + instCnt + "개 항목을 새로 설치했습니다"
           : "동기화 완료 · 선택한 모든 항목이 이미 호스트와 일치합니다";
-        setEnvLiveProgress({ stateKind: "done", title: summaryTitle, counter: "100%", pct: 100, detail: "Premiere Pro에서 호스트와 동일한 폰트·템플릿·프리셋을 바로 사용할 수 있습니다." });
+        setEnvLiveProgress({ stateKind: "done", title: summaryTitle, counter: "100%", pct: 100, detail: "확장 패널이 새로 설치된 경우 Premiere Pro를 한 번 재실행하면 창 > 확장 기능 메뉴에 바로 표시됩니다." });
         showNotice(summaryTitle);
       }
     } catch (e) {
