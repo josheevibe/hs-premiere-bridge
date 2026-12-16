@@ -16,6 +16,8 @@ HS Premiere Bridge v3.0.0 — Fluid Hardware Streaming & Virtual Drive Unified D
 """
 
 import argparse
+import base64
+import concurrent.futures
 import json
 import mimetypes
 import os
@@ -35,7 +37,7 @@ import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 try:
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
@@ -61,13 +63,13 @@ from env_migrator import (
     safe_is_file,
     urlopen_with_macos_certs,
 )
-from fluid_stream_server import FluidStreamHostEngine, STREAMABLE_EXTENSIONS
-from peak_cache_bridge import HostPeakCacheIndex, patch_pek_chunk_content_state
+from fluid_stream_server import FLUID_WAV_MIN_BYTES, FluidStreamHostEngine, STREAMABLE_EXTENSIONS
+from peak_cache_bridge import HostPeakCacheIndex, _is_safe_indexed_path_str, patch_pek_chunk_content_state
 from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import PASSTHROUGH_MAX_BYTES, VirtualDriveManager
 
-DAEMON_VERSION = "3.6.0"
+DAEMON_VERSION = "3.7.0"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -795,6 +797,8 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 "/api/fluid/wav-plan",
                 "/api/fluid/wav-seg",
                 "/api/fluid/peak-",
+                "/api/fluid/project-open-bundle",
+                "/api/fluid/plan-header-batch",
                 "/api/fs/stream",
                 "/api/fs/stat",
             )
@@ -818,7 +822,10 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Bridge-Token, Range")
-        self.send_header("Access-Control-Expose-Headers", "X-Fluid-Tier, X-Fluid-Encode-Ms, X-Bundle-Archive, X-Bridge-Codec, X-Raw-Length")
+        self.send_header(
+            "Access-Control-Expose-Headers",
+            "X-Fluid-Tier, X-Fluid-Encode-Ms, X-Fluid-Pair, X-Bundle-Archive, X-Bridge-Codec, X-Raw-Length",
+        )
 
     def _is_localhost(self) -> bool:
         if self.client_address[0] not in {"127.0.0.1", "::1"}:
@@ -1136,9 +1143,24 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                 gop_idx = int((qs.get("gop") or ["0"])[0])
                 policy = (qs.get("policy") or [""])[0].strip()
                 is_pf = (qs.get("pf") or ["0"])[0] == "1"
+                want_pair = (qs.get("pair") or ["0"])[0] == "1" and gop_idx == 0
                 found = resolve_existing_unicode_path(raw_p)
                 if not found or not found.is_file() or not is_allowed_host_fs_path(found):
                     self._send_json({"error": "유효하지 않은 영상 경로입니다."}, status=404)
+                    return
+                if want_pair:
+                    pkt, meta = self.state.fluid_host.get_encoded_gop_pair_packet(
+                        file_path=found,
+                        client_policy=policy,
+                    )
+                    self._send_bytes(
+                        pkt,
+                        extra_headers={
+                            "X-Fluid-Tier": str(meta.get("tier", "high")),
+                            "X-Fluid-Encode-Ms": str(meta.get("encode_ms", 0.0)),
+                            "X-Fluid-Pair": "1" if meta.get("pair") else "0",
+                        },
+                    )
                     return
                 pkt, meta = self.state.fluid_host.get_encoded_gop_packet(
                     file_path=found,
@@ -1558,6 +1580,184 @@ class BridgeRequestHandler(BaseHTTPRequestHandler):
                     peek_fluid_plan_fn=self.state.fluid_host.peek_virtual_plan,
                 )
                 self._send_json({"ok": True, "entries": entries, "count": len(entries)})
+                return
+
+            if route == "/api/fluid/project-open-bundle":
+                t_b0 = time.perf_counter()
+                body = self._read_json_body()
+                raw_paths = body.get("paths") or []
+                if not isinstance(raw_paths, list):
+                    self._send_json({"error": "paths 배열이 필요합니다."}, status=400)
+                    return
+                capped_paths = [str(p).strip() for p in raw_paths[:1800] if isinstance(p, str) and str(p).strip()]
+
+                # 1) 피크파일 인덱스 즉시 수집 (0 SMB stat)
+                peak_entries = self.state.peak_index.resolve_peaks_for_paths(
+                    raw_paths=capped_paths,
+                    resolve_path_fn=resolve_existing_unicode_path,
+                    is_allowed_fn=is_allowed_host_fs_path,
+                    is_fluid_candidate_fn=lambda nm, sz: (
+                        sz > PASSTHROUGH_MAX_BYTES and Path(nm).suffix.lower() in STREAMABLE_EXTENSIONS
+                    ),
+                    peek_fluid_plan_fn=self.state.fluid_host.peek_virtual_plan,
+                )
+
+                # 2) 주변 수천 개 비참조 형제 파일 스캔을 생략하고, 프로젝트가 실제 참조하는 에셋만 16스레드 직접 stat!
+                dedup_targets: List[str] = []
+                seen_nfc: Set[str] = set()
+                for rp in capped_paths:
+                    norm_p = unicodedata.normalize("NFC", rp)
+                    if not _is_safe_indexed_path_str(norm_p) or norm_p in seen_nfc:
+                        continue
+                    seen_nfc.add(norm_p)
+                    dedup_targets.append(norm_p)
+
+                def _stat_one_ref(norm_p: str) -> Optional[Tuple[Path, str, int, int, bool]]:
+                    p_obj = Path(norm_p)
+                    try:
+                        st = p_obj.stat()
+                        actual_p = p_obj
+                    except OSError:
+                        found = resolve_existing_unicode_path(norm_p)
+                        if found is None:
+                            return None
+                        try:
+                            st = found.stat()
+                            actual_p = found
+                        except OSError:
+                            return None
+                    is_d = os.path.isdir(actual_p)
+                    return (
+                        actual_p,
+                        unicodedata.normalize("NFC", str(actual_p)),
+                        0 if is_d else int(st.st_size),
+                        int(st.st_mtime),
+                        is_d,
+                    )
+
+                resolved_stats: List[Tuple[Path, str, int, int, bool]] = []
+                if dedup_targets:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="bundle_st") as spool:
+                        for sres in spool.map(_stat_one_ref, dedup_targets):
+                            if sres is not None:
+                                resolved_stats.append(sres)
+
+                # 3) 기캐시된 플랜을 즉시 포함하고, 미캐시 영상/WAV는 호스트 병렬 프리워머 즉시 가동!
+                files_payload: List[Dict[str, Any]] = []
+                cached_video_plans: Dict[str, Dict[str, Any]] = {}
+                cached_wav_plans: Dict[str, Dict[str, Any]] = {}
+                uncached_videos: List[Path] = []
+                uncached_wavs: List[Path] = []
+                referenced_fluid_videos: List[Path] = []
+
+                for p_obj, p_nfc, esz, emt, is_d in resolved_stats:
+                    files_payload.append(
+                        {
+                            "path": str(p_obj),
+                            "size": esz,
+                            "mtime": emt,
+                            "is_dir": is_d,
+                        }
+                    )
+                    if is_d:
+                        continue
+                    sfx = p_obj.suffix.lower()
+                    if esz > PASSTHROUGH_MAX_BYTES and sfx in STREAMABLE_EXTENSIONS:
+                        vpl = self.state.fluid_host.peek_virtual_plan(p_obj, esz, emt)
+                        if vpl is not None:
+                            clean_vpl = dict(vpl)
+                            clean_vpl.pop("header_bytes", None)
+                            cached_video_plans[p_nfc] = clean_vpl
+                            if clean_vpl.get("mode") == "fluid_jit":
+                                referenced_fluid_videos.append(p_obj)
+                        else:
+                            uncached_videos.append(p_obj)
+                    elif esz >= FLUID_WAV_MIN_BYTES and sfx == ".wav":
+                        wpl = self.state.fluid_host.peek_wav_plan(p_obj, esz, emt)
+                        if wpl is not None:
+                            cached_wav_plans[p_nfc] = wpl
+                        else:
+                            uncached_wavs.append(p_obj)
+
+                warm_video_targets = list(uncached_videos) + referenced_fluid_videos
+                if warm_video_targets or uncached_wavs:
+                    self.state.fluid_host.prewarm_project_media_async(warm_video_targets, uncached_wavs)
+
+                bundle_obj = {
+                    "ok": True,
+                    "roots": list_host_fs_roots(),
+                    "peaks": peak_entries,
+                    "files": files_payload,
+                    "video_plans": cached_video_plans,
+                    "wav_plans": cached_wav_plans,
+                    "uncached_video_count": len(uncached_videos),
+                }
+                raw_json = json.dumps(bundle_obj, ensure_ascii=False).encode("utf-8")
+                comp_json = zlib.compress(raw_json, level=1)
+                dur_ms = (time.perf_counter() - t_b0) * 1000.0
+                try:
+                    sys.stdout.write(
+                        f"[{time.strftime('%H:%M:%S')}] ProjectOpenBundle: files={len(files_payload)}, peaks={len(peak_entries)}, "
+                        f"vplans={len(cached_video_plans)} (+{len(uncached_videos)} warming), bytes={len(comp_json)//1024}KB ({dur_ms:.0f}ms)\n"
+                    )
+                    sys.stdout.flush()
+                except OSError:
+                    pass
+                self._send_bytes(
+                    comp_json,
+                    content_type="application/json; charset=utf-8",
+                    extra_headers={
+                        "X-Bridge-Codec": "zlib",
+                        "X-Raw-Length": str(len(raw_json)),
+                    },
+                )
+                return
+
+            if route == "/api/fluid/plan-header-batch":
+                body = self._read_json_body()
+                raw_paths = body.get("paths") or []
+                if not isinstance(raw_paths, list):
+                    self._send_json({"error": "paths 배열이 필요합니다."}, status=400)
+                    return
+                want_headers = bool(body.get("include_headers", True))
+                targets = [str(p).strip() for p in raw_paths[:28] if isinstance(p, str) and str(p).strip()]
+
+                def _load_one_ph(rp: str) -> Optional[Tuple[str, Dict[str, Any]]]:
+                    norm_p = unicodedata.normalize("NFC", rp)
+                    if not _is_safe_indexed_path_str(norm_p):
+                        return None
+                    found = resolve_existing_unicode_path(rp)
+                    if found is None or not found.is_file() or not is_allowed_host_fs_path(found):
+                        return None
+                    try:
+                        pl = dict(self.state.fluid_host.get_virtual_plan(found))
+                        pl.pop("header_bytes", None)
+                        hdr_b64 = ""
+                        if want_headers and pl.get("mode") == "fluid_jit":
+                            hb = self.state.fluid_host.get_virtual_header_bytes(found)
+                            if hb:
+                                hdr_b64 = base64.b64encode(hb).decode("ascii")
+                        return (norm_p, {"plan": pl, "header_b64": hdr_b64})
+                    except Exception:
+                        return None
+
+                items_out: Dict[str, Dict[str, Any]] = {}
+                if targets:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="ph_batch") as ph_pool:
+                        for ph_res in ph_pool.map(_load_one_ph, targets):
+                            if ph_res is not None:
+                                items_out[ph_res[0]] = ph_res[1]
+
+                raw_out = json.dumps({"ok": True, "items": items_out}, ensure_ascii=False).encode("utf-8")
+                comp_out = zlib.compress(raw_out, level=1)
+                self._send_bytes(
+                    comp_out,
+                    content_type="application/json; charset=utf-8",
+                    extra_headers={
+                        "X-Bridge-Codec": "zlib",
+                        "X-Raw-Length": str(len(raw_out)),
+                    },
+                )
                 return
 
             if route == "/api/host/recheck-permissions":

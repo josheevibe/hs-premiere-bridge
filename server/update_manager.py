@@ -26,12 +26,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.6.0"
-APP_BUILD = 360
+APP_VERSION = "3.7.0"
+APP_BUILD = 370
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "호스트 맥 피크파일(.pek) 무다운로드 자동 가상 연결 엔진 탑재(새 프로젝트 오픈 시 26시간 오디오 백그라운드 파형 재스캔 0건 · 즉시 파형 표시), "
-    "Auto-Save 수백 개 .prproj 0ms 즉시 크기 확정 및 병렬 .MTS 단일 세마포어 QoS 포함"
+    "초고속 미디어 리링크 엔진 탑재(.prproj 오픈 시 참조 경로·플랜·가상 헤더 일괄 번들 적재, "
+    "정품 VideoToolbox 끝단 검증 패스트패스, GOP 0+1 단일 왕복 및 호스트 멀티워커 선행 웜업, 오디오 마이크로 프로브 직결로 리링크 소요 시간 대폭 단축) "
+    "및 호스트 피크파일(.pek) 무다운로드 자동 연결 포함"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 

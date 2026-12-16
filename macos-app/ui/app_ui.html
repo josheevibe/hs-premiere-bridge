@@ -1107,7 +1107,7 @@
         <span id="statusPluginState" style="flex-shrink:0;">프리미어 확장: 확인 중</span>
       </div>
       <div class="row" style="gap:8px;flex-shrink:0;">
-        <span id="statusAppVer" class="mono">v3.6.0</span>
+        <span id="statusAppVer" class="mono">v3.7.0</span>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.checkForUpdatesManual()">업데이트 확인</button>
         <button class="btn-secondary" style="height:20px;padding:0 7px;font-size:12px;" onclick="UI.openUpdateSettingsModal(this)">업데이트 설정</button>
         <span id="statusPortInfo">로컬 포트 <span class="mono">19765</span></span>
@@ -1162,7 +1162,7 @@
   <div class="modal-sheet">
     <div class="row" style="justify-content:space-between;margin-bottom:12px;">
       <h2 id="modalUpdateTitle" class="card-title" style="font-size:15px;margin:0;">자동 업데이트 및 GitHub 연동 설정</h2>
-      <span id="modalCurVerBadge" class="mono row-sub">현재 v3.2.0</span>
+      <span id="modalCurVerBadge" class="mono row-sub">현재 v3.7.0</span>
     </div>
     <p class="card-desc" style="margin-bottom:14px;">별도 서버나 GitHub 설정이 없어도 호스트 본체 맥이 업데이트되면 리모트 맥북에서 자동으로 감지해 원클릭 설치합니다. GitHub 저장소를 등록하면 호스트와 리모트 모두 GitHub Releases에서도 업데이트를 받을 수 있습니다.</p>
 
@@ -1204,7 +1204,7 @@
 
   const HOST_LOCAL = "http://127.0.0.1:19765";
   const REMOTE_LOCAL = "http://127.0.0.1:19766";
-  const EXPECTED_VER = "3.6.0";
+  const EXPECTED_VER = "3.7.0";
 
   const ENV_CATEGORIES = [
     { key: "fonts", title: "설치된 폰트", desc: "사용자 및 공용 서체를 ~/Library/Fonts에 복제합니다." },
@@ -1242,7 +1242,7 @@
     envSyncRunning: false,
     lastSharedSessionTs: 0,
     premiereLiveOnline: false,
-    appVersion: "3.6.0",
+    appVersion: "3.7.0",
     updateInfo: null,
     updateDismissedVer: "",
     updateRunning: false,

@@ -53,6 +53,7 @@ from fluid_stream_server import (
     P_SLOT_BYTES,
     PASSTHROUGH_MAX_BYTES,
     STREAMABLE_EXTENSIONS,
+    build_synthetic_probe_hsgp_packet,
     unpack_and_pad_gop_packet,
 )
 from peak_cache_bridge import PEAK_CAPABLE_EXTENSIONS, RemotePeakLinker, VIRTUAL_PEK_NAME_RE
@@ -425,8 +426,8 @@ def pad_prproj_bytes_to_target_size(data: bytes, target_size: int) -> bytes:
     return data
 
 
-def extract_prproj_media_host_paths(raw_bytes: bytes) -> List[str]:
-    """열려는 .prproj 내부에서 참조하는 모든 오디오·영상 호스트 절대 경로(/Volumes/..., /Users/...)를 추출한다."""
+def extract_prproj_all_host_paths(raw_bytes: bytes) -> List[str]:
+    """열려는 .prproj 내부에서 참조하는 모든 고유 호스트 에셋 경로(영상·오디오·이미지·그래픽 등 전체)를 추출한다."""
     is_gz = raw_bytes[:2] == b"\x1f\x8b"
     try:
         xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
@@ -441,13 +442,15 @@ def extract_prproj_media_host_paths(raw_bytes: bytes) -> List[str]:
             continue
         if val.startswith("/Volumes/") or val.startswith("/Users/"):
             norm_v = unicodedata.normalize("NFC", val)
-            if norm_v in seen:
-                continue
-            if Path(norm_v).suffix.lower() not in PEAK_CAPABLE_EXTENSIONS:
-                continue
-            seen.add(norm_v)
-            found.append(norm_v)
+            if norm_v not in seen:
+                seen.add(norm_v)
+                found.append(norm_v)
     return found
+
+
+def extract_prproj_media_host_paths(raw_bytes: bytes) -> List[str]:
+    """열려는 .prproj 내부에서 참조하는 모든 오디오·영상 호스트 절대 경로(/Volumes/..., /Users/...)를 추출한다."""
+    return [p for p in extract_prproj_all_host_paths(raw_bytes) if Path(p).suffix.lower() in PEAK_CAPABLE_EXTENSIONS]
 
 
 def translate_prproj_bytes_on_read(
@@ -634,6 +637,8 @@ class RemoteFluidCache:
         self.plan_cache: Dict[str, Dict[str, Any]] = {}
         self.wav_plan_cache: Dict[str, Dict[str, Any]] = {}
         self.header_cache: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
+        # (sig, gop_idx) -> (expire_ts, padded_gop_bytes) — 리링크 끝단(EOF) 잘림 검증 전용 단기 RAM 캐시(디스크 미오염)
+        self.ephemeral_tail_probes: "collections.OrderedDict[Tuple[str, int], Tuple[float, bytes]]" = collections.OrderedDict()
 
         # 리모트 로컬 AudioToolbox AAC->PCM 고속 디코더 워커 풀 (16초 오디오 4ms 복원)
         self._audio_dec_workers: List[FluidHardwareWorker] = []
@@ -711,6 +716,7 @@ class RemoteFluidCache:
             self.plan_cache.clear()
             self.wav_plan_cache.clear()
             self.header_cache.clear()
+            self.ephemeral_tail_probes.clear()
             self.seek_gen_by_file.clear()
             self.pf_video_targets.clear()
             self.pf_video_active.clear()
@@ -758,6 +764,125 @@ class RemoteFluidCache:
         sub = self.cache_dir / key[:2]
         sub.mkdir(parents=True, exist_ok=True)
         return sub / f"{key}.{ext}"
+
+    def ingest_preloaded_video_plan(
+        self,
+        host_url: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        plan: Dict[str, Any],
+        save_disk: bool = True,
+    ) -> None:
+        if not host_url or not host_path or not plan:
+            return
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            self.plan_cache[sig] = plan
+        if save_disk:
+            pfile = self._disk_item_path(f"plan_{sig}", "json")
+            if not pfile.is_file():
+                tmp = pfile.parent / f".tmp_{pfile.name}_{threading.get_ident()}"
+                try:
+                    tmp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                    tmp.replace(pfile)
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+
+    def ingest_preloaded_video_header(
+        self,
+        host_url: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        raw_hdr: bytes,
+        save_disk: bool = True,
+    ) -> None:
+        if not host_url or not host_path or not raw_hdr:
+            return
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            self.header_cache[sig] = raw_hdr
+            while len(self.header_cache) > 360:
+                self.header_cache.popitem(last=False)
+        if save_disk:
+            hfile = self._disk_item_path(f"hdr_{sig}", "bin")
+            if not hfile.is_file():
+                tmp = hfile.parent / f".tmp_{hfile.name}_{threading.get_ident()}"
+                try:
+                    tmp.write_bytes(raw_hdr)
+                    tmp.replace(hfile)
+                except OSError:
+                    tmp.unlink(missing_ok=True)
+
+    def has_local_video_header(self, host_url: str, host_path: str, orig_size: int, mtime: int) -> bool:
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        with self.lock:
+            if sig in self.header_cache:
+                return True
+        return self._disk_item_path(f"hdr_{sig}", "bin").is_file()
+
+    def ingest_preloaded_wav_plan(
+        self,
+        host_url: str,
+        host_path: str,
+        orig_size: int,
+        mtime: int,
+        plan: Dict[str, Any],
+    ) -> None:
+        if not host_url or not host_path or not plan:
+            return
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        enriched = dict(plan)
+        enriched["_hdr_bytes"] = base64.b64decode(enriched["header_b64"]) if enriched.get("header_b64") else b""
+        enriched["_tail_bytes"] = base64.b64decode(enriched["tail_b64"]) if enriched.get("tail_b64") is not None else None
+        with self.lock:
+            self.wav_plan_cache[sig] = enriched
+        pfile = self._disk_item_path(f"wavplan_{sig}", "json")
+        if not pfile.is_file():
+            tmp = pfile.parent / f".tmp_{pfile.name}_{threading.get_ident()}"
+            try:
+                tmp.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(pfile)
+            except OSError:
+                tmp.unlink(missing_ok=True)
+
+    def is_gop_cached_locally(self, host_url: str, host_path: str, orig_size: int, mtime: int, gop_idx: int) -> bool:
+        sig = self._file_sig(host_url, host_path, orig_size, mtime)
+        gkey = f"gop_{sig}_{gop_idx:06d}"
+        with self.lock:
+            if gkey in self.ram_gops:
+                return True
+        return self._disk_item_path(gkey, "hsgp").is_file()
+
+    def _build_or_get_tail_probe_gop(self, sig: str, plan: Dict[str, Any], gop_idx: int) -> Optional[bytes]:
+        pidr = str(plan.get("probe_idr_b64") or "")
+        pp = str(plan.get("probe_p_b64") or "")
+        if not pidr:
+            return None
+        now = time.time()
+        key = (sig, gop_idx)
+        with self.lock:
+            hit = self.ephemeral_tail_probes.get(key)
+            if hit is not None and hit[0] > now:
+                self.ephemeral_tail_probes.move_to_end(key)
+                self.cache_hits += 1
+                return hit[1]
+        start_frame = gop_idx * GOP_FRAMES
+        expected_frames = min(GOP_FRAMES, int(plan["total_frames"]) - start_frame)
+        if expected_frames <= 0:
+            return None
+        try:
+            syn_pkt = build_synthetic_probe_hsgp_packet(pidr, pp, expected_frames)
+            padded = unpack_and_pad_gop_packet(syn_pkt, expected_frames)
+            with self.lock:
+                self.ephemeral_tail_probes[key] = (now + 25.0, padded)
+                while len(self.ephemeral_tail_probes) > 24:
+                    self.ephemeral_tail_probes.popitem(last=False)
+                self.cache_hits += 1
+            return padded
+        except Exception:
+            return None
 
     def peek_cached_video_plan(
         self, host_url: str, host_path: str, orig_size: int, mtime: int
@@ -877,6 +1002,7 @@ class RemoteFluidCache:
         gop_idx: int,
         is_prefetch: bool = False,
         expected_gen: Optional[int] = None,
+        allow_head_pair: bool = False,
     ) -> bytes:
         if expected_gen is not None:
             with self.lock:
@@ -910,6 +1036,14 @@ class RemoteFluidCache:
             except Exception:
                 dfile.unlink(missing_ok=True)
 
+        want_pair = (
+            allow_head_pair
+            and gop_idx == 0
+            and not is_prefetch
+            and int(plan.get("num_gops") or 0) >= 2
+            and not self.is_gop_cached_locally(host_url, host_path, plan["orig_size"], plan["mtime"], 1)
+        )
+
         def _download_gop() -> bytes:
             with self.lock:
                 hit2 = self.ram_gops.get(gkey)
@@ -921,17 +1055,26 @@ class RemoteFluidCache:
                 except Exception:
                     dfile.unlink(missing_ok=True)
 
-            q = urllib.parse.urlencode(
-                {
-                    "path": host_path,
-                    "gop": str(gop_idx),
-                    "policy": self.quality_policy,
-                    "pf": "1" if is_prefetch else "0",
-                }
-            )
-            _, resp_hdrs, pkt = self.http_pool.request(host_url, f"/api/fluid/gop?{q}", token=token, timeout=28.0)
+            q_params = {
+                "path": host_path,
+                "gop": str(gop_idx),
+                "policy": self.quality_policy,
+                "pf": "1" if is_prefetch else "0",
+            }
+            if want_pair:
+                q_params["pair"] = "1"
+            q = urllib.parse.urlencode(q_params)
+            _, resp_hdrs, raw_resp = self.http_pool.request(host_url, f"/api/fluid/gop?{q}", token=token, timeout=28.0)
             tier_hdr = resp_hdrs.get("x-fluid-tier") or ""
             ms_hdr = resp_hdrs.get("x-fluid-encode-ms") or ""
+
+            pkt = raw_resp
+            pkt1_opt: Optional[bytes] = None
+            if len(raw_resp) >= 16 and raw_resp[:4] == b"HSG2":
+                l0, l1 = struct.unpack(">II", raw_resp[4:12])
+                if 12 + l0 + l1 <= len(raw_resp):
+                    pkt = raw_resp[12 : 12 + l0]
+                    pkt1_opt = raw_resp[12 + l0 : 12 + l0 + l1]
 
             padded = unpack_and_pad_gop_packet(pkt, expected_frames)
             tmp = dfile.parent / f".tmp_{dfile.name}_{threading.get_ident()}"
@@ -941,6 +1084,23 @@ class RemoteFluidCache:
             except OSError:
                 tmp.unlink(missing_ok=True)
 
+            padded1_opt: Optional[bytes] = None
+            gkey1 = f"gop_{sig}_000001"
+            if pkt1_opt:
+                exp_f1 = min(GOP_FRAMES, int(plan["total_frames"]) - GOP_FRAMES)
+                if exp_f1 > 0:
+                    try:
+                        padded1_opt = unpack_and_pad_gop_packet(pkt1_opt, exp_f1)
+                        dfile1 = self._disk_item_path(gkey1, "hsgp")
+                        tmp1 = dfile1.parent / f".tmp_{dfile1.name}_{threading.get_ident()}"
+                        try:
+                            tmp1.write_bytes(pkt1_opt)
+                            tmp1.replace(dfile1)
+                        except OSError:
+                            tmp1.unlink(missing_ok=True)
+                    except Exception:
+                        padded1_opt = None
+
             with self.lock:
                 if tier_hdr:
                     self.last_host_tier = tier_hdr
@@ -949,9 +1109,11 @@ class RemoteFluidCache:
                         self.last_encode_ms = float(ms_hdr)
                     except ValueError:
                         pass
-                self.network_gops += 1
-                self.network_bytes += len(pkt)
+                self.network_gops += 2 if padded1_opt is not None else 1
+                self.network_bytes += len(raw_resp)
                 self.ram_gops[gkey] = padded
+                if padded1_opt is not None:
+                    self.ram_gops[gkey1] = padded1_opt
                 while len(self.ram_gops) > 240:
                     self.ram_gops.popitem(last=False)
             return padded
@@ -1475,6 +1637,67 @@ class RemoteFluidCache:
         except Exception:
             pass
 
+    def _is_audio_seg_cached_locally(self, kind_tag: str, sig: str, seg_idx: int) -> bool:
+        skey = f"{kind_tag}_{sig}_{seg_idx:05d}"
+        with self.lock:
+            if skey in self.ram_audio_segs:
+                return True
+        return self._disk_item_path(skey, "m4a").is_file()
+
+    def _read_exact_aux_micro_probe(
+        self,
+        host_url: str,
+        token: str,
+        host_path: str,
+        sig: str,
+        aux_total: int,
+        aux_offset: int,
+        count: int,
+    ) -> bytes:
+        """
+        리링크 시점의 앞단(<=128KB) 및 끝단(EOF) 오디오 확인 프로브에 대해 16초(3MB) 전체 AAC 인코딩을 생략하고,
+        128KB 단위 원본 PCM 마이크로 슬라이스를 zlib 압축으로 즉시 직결 수신해 RAM 캐싱한다.
+        """
+        MICRO_BLK = 131072
+        if aux_offset >= aux_total or count <= 0:
+            return b""
+        end_off = min(aux_total, aux_offset + count)
+        first_b = aux_offset // MICRO_BLK
+        last_b = (end_off - 1) // MICRO_BLK
+        out = bytearray()
+        for b_idx in range(first_b, last_b + 1):
+            b_start = b_idx * MICRO_BLK
+            b_len = min(MICRO_BLK, aux_total - b_start)
+            mkey = f"auxprb_{sig}_{b_idx:06d}"
+            blk_bytes: Optional[bytes] = None
+            with self.lock:
+                hit = self.ram_blocks.get(mkey)
+                if hit is not None and len(hit) == b_len:
+                    self.ram_blocks.move_to_end(mkey)
+                    self.cache_hits += 1
+                    blk_bytes = hit
+            if blk_bytes is None:
+                def _dl_micro(bs: int = b_start, bl: int = b_len, mk: str = mkey) -> bytes:
+                    with self.lock:
+                        h2 = self.ram_blocks.get(mk)
+                        if h2 is not None and len(h2) == bl:
+                            return h2
+                    q = urllib.parse.urlencode({"path": host_path, "offset": str(bs), "length": str(bl), "z": "1"})
+                    _, rh, npay = self.http_pool.request(host_url, f"/api/fluid/aux?{q}", token=token, timeout=20.0)
+                    raw_b = zlib.decompress(npay) if rh.get("x-bridge-codec") == "zlib" else npay
+                    with self.lock:
+                        self.network_bytes += len(npay)
+                        self.ram_blocks[mk] = raw_b
+                        while len(self.ram_blocks) > 256:
+                            self.ram_blocks.popitem(last=False)
+                    return raw_b
+                blk_bytes = self.sf.do(f"auxprb:{mkey}", _dl_micro)
+            s_in = max(0, aux_offset - b_start)
+            e_in = min(len(blk_bytes), end_off - b_start)
+            if e_in > s_in:
+                out.extend(blk_bytes[s_in:e_in])
+        return bytes(out)
+
     def read_virtual_wav(
         self,
         host_url: str,
@@ -1524,75 +1747,91 @@ class RemoteFluidCache:
             num_segs = int(wp["num_segs"])
             first_seg = (cur - data_off) // seg_bytes
             last_seg = min(num_segs - 1, (z_end - 1 - data_off) // seg_bytes)
+            req_pcm_len = z_end - cur
 
-            try:
-                for s_idx in range(first_seg, last_seg + 1):
-                    seg_start_off = data_off + s_idx * seg_bytes
-                    seg_pcm = self._fetch_fluid_audio_segment(
-                        host_url=host_url,
-                        token=token,
-                        host_path=host_path,
-                        sig=sig,
-                        endpoint="/api/fluid/wav-seg",
-                        kind_tag="wava",
-                        seg_idx=s_idx,
-                        total_frames=int(wp["total_frames"]),
-                        seg_frames=int(wp["seg_frames"]),
-                        channels=int(wp["channels"]),
-                        sample_rate=int(wp["sample_rate"]),
-                        sample_fmt=str(wp["sample_fmt"]),
-                        bytes_per_frame=int(wp["bytes_per_frame"]),
-                    )
-                    s_in = max(0, cur - seg_start_off)
-                    e_in = min(len(seg_pcm), z_end - seg_start_off)
-                    if e_in > s_in:
-                        out.extend(seg_pcm[s_in:e_in])
-                    cur = seg_start_off + e_in
+            with self.lock:
+                prev_w_st = self.audio_seq_by_file.get(f"wavpf:{host_path}")
+                prev_w_seg = prev_w_st[0] if isinstance(prev_w_st, tuple) else -99
 
-                # 파일 앞단(<=1) 및 끝단(EOF) 초기화 프로브에서는 불필요한 프리페치를 막고,
-                # 백그라운드 .pek 초고속 파형 스캔(16초 세그먼트를 3초 미만 간격으로 3회 이상 연속 돌파)은 더블 프리페치를 억제하며,
-                # 실제 1x 타임라인 재생에는 +16초 -> +32초 로컬 RAM 선행 디코딩을 적용해 오디오 클럭 언더런 0%를 보장!
-                is_probe_read = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
-                if not is_probe_read:
-                    pf_key = f"wavpf:{host_path}"
-                    ahead_tuple: Tuple[int, ...] = ()
-                    now_ts = time.time()
-                    with self.lock:
-                        prev_state = self.audio_seq_by_file.get(pf_key)
-                        prev_s = prev_state[0] if isinstance(prev_state, tuple) else -99
-                        prev_ts = prev_state[1] if isinstance(prev_state, tuple) else 0.0
-                        fast_cnt = prev_state[2] if isinstance(prev_state, tuple) else 0
-                        if last_seg != prev_s:
-                            if last_seg == prev_s + 1 and (now_ts - prev_ts) < 3.0:
-                                fast_cnt += 1
-                            elif last_seg != prev_s + 1 or (now_ts - prev_ts) >= 4.0:
-                                fast_cnt = 0
-                            self.audio_seq_by_file[pf_key] = (last_seg, now_ts, fast_cnt)
-                            if fast_cnt >= 3:
-                                ahead_tuple = ()
-                            else:
-                                ahead_tuple = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
-                    for ahead in ahead_tuple:
-                        ns = last_seg + ahead
-                        if ns < num_segs:
-                            self.prefetch_pool.submit(
-                                self._safe_prefetch_audio_seg,
-                                host_url,
-                                token,
-                                host_path,
-                                sig,
-                                "/api/fluid/wav-seg",
-                                "wava",
-                                ns,
-                                int(wp["total_frames"]),
-                                int(wp["seg_frames"]),
-                                int(wp["channels"]),
-                                int(wp["sample_rate"]),
-                                str(wp["sample_fmt"]),
-                                int(wp["bytes_per_frame"]),
-                            )
-            except Exception:
-                return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
+            use_wav_micro_probe = (
+                num_segs >= 4
+                and (last_seg - first_seg) <= 1
+                and req_pcm_len <= 589824
+                and not all(self._is_audio_seg_cached_locally("wava", sig, s) for s in range(first_seg, last_seg + 1))
+                and (
+                    ((cur - data_off) + req_pcm_len <= 1245184 and prev_w_seg < 0)
+                    or (first_seg >= num_segs - 2 and prev_w_seg < first_seg - 2)
+                )
+            )
+            if use_wav_micro_probe:
+                out.extend(self.read_raw_range(host_url, token, host_path, orig_size, mtime, cur, req_pcm_len))
+                cur = z_end
+            else:
+                try:
+                    for s_idx in range(first_seg, last_seg + 1):
+                        seg_start_off = data_off + s_idx * seg_bytes
+                        seg_pcm = self._fetch_fluid_audio_segment(
+                            host_url=host_url,
+                            token=token,
+                            host_path=host_path,
+                            sig=sig,
+                            endpoint="/api/fluid/wav-seg",
+                            kind_tag="wava",
+                            seg_idx=s_idx,
+                            total_frames=int(wp["total_frames"]),
+                            seg_frames=int(wp["seg_frames"]),
+                            channels=int(wp["channels"]),
+                            sample_rate=int(wp["sample_rate"]),
+                            sample_fmt=str(wp["sample_fmt"]),
+                            bytes_per_frame=int(wp["bytes_per_frame"]),
+                        )
+                        s_in = max(0, cur - seg_start_off)
+                        e_in = min(len(seg_pcm), z_end - seg_start_off)
+                        if e_in > s_in:
+                            out.extend(seg_pcm[s_in:e_in])
+                        cur = seg_start_off + e_in
+
+                    is_probe_read = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
+                    if not is_probe_read:
+                        pf_key = f"wavpf:{host_path}"
+                        ahead_tuple: Tuple[int, ...] = ()
+                        now_ts = time.time()
+                        with self.lock:
+                            prev_state = self.audio_seq_by_file.get(pf_key)
+                            prev_s = prev_state[0] if isinstance(prev_state, tuple) else -99
+                            prev_ts = prev_state[1] if isinstance(prev_state, tuple) else 0.0
+                            fast_cnt = prev_state[2] if isinstance(prev_state, tuple) else 0
+                            if last_seg != prev_s:
+                                if last_seg == prev_s + 1 and (now_ts - prev_ts) < 3.0:
+                                    fast_cnt += 1
+                                elif last_seg != prev_s + 1 or (now_ts - prev_ts) >= 4.0:
+                                    fast_cnt = 0
+                                self.audio_seq_by_file[pf_key] = (last_seg, now_ts, fast_cnt)
+                                if fast_cnt >= 3:
+                                    ahead_tuple = ()
+                                else:
+                                    ahead_tuple = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                        for ahead in ahead_tuple:
+                            ns = last_seg + ahead
+                            if ns < num_segs:
+                                self.prefetch_pool.submit(
+                                    self._safe_prefetch_audio_seg,
+                                    host_url,
+                                    token,
+                                    host_path,
+                                    sig,
+                                    "/api/fluid/wav-seg",
+                                    "wava",
+                                    ns,
+                                    int(wp["total_frames"]),
+                                    int(wp["seg_frames"]),
+                                    int(wp["channels"]),
+                                    int(wp["sample_rate"]),
+                                    str(wp["sample_fmt"]),
+                                    int(wp["bytes_per_frame"]),
+                                )
+                except Exception:
+                    return self.read_raw_range(host_url, token, host_path, orig_size, mtime, offset, count)
 
         # 3) Trailing XMP / BWF Metadata Zone
         if cur < end_off:
@@ -1632,10 +1871,13 @@ class RemoteFluidCache:
         out = bytearray()
         cur = aux_offset
 
-        # 앞쪽 비-오디오 청크(예: 4바이트 tmcd 타임코드)
+        # 앞쪽 비-오디오 청크(예: 4바이트 tmcd 타임코드) — 128KB 이하일 때 1MB 블록 대신 마이크로 프로브 블록과 공유
         if cur < pcm_start:
             pre_end = min(end_aux, pcm_start)
-            out.extend(self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, cur, pre_end - cur))
+            if (pre_end - cur) <= 131072:
+                out.extend(self._read_exact_aux_micro_probe(host_url, token, host_path, sig, aux_total, cur, pre_end - cur))
+            else:
+                out.extend(self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, cur, pre_end - cur))
             cur = pre_end
 
         # 카메라 내장 비압축 PCM(sowt 등) 16초 Fluid AAC 스트림 구간
@@ -1645,71 +1887,91 @@ class RemoteFluidCache:
             num_segs = int(ap["num_segs"])
             first_seg = (cur - pcm_start) // seg_bytes
             last_seg = min(num_segs - 1, (z_end - 1 - pcm_start) // seg_bytes)
-            try:
-                for s_idx in range(first_seg, last_seg + 1):
-                    seg_start_off = pcm_start + s_idx * seg_bytes
-                    seg_pcm = self._fetch_fluid_audio_segment(
-                        host_url=host_url,
-                        token=token,
-                        host_path=host_path,
-                        sig=sig,
-                        endpoint="/api/fluid/aux-seg",
-                        kind_tag="auxa",
-                        seg_idx=s_idx,
-                        total_frames=int(ap["total_frames"]),
-                        seg_frames=int(ap["seg_frames"]),
-                        channels=int(ap["channels"]),
-                        sample_rate=int(ap["sample_rate"]),
-                        sample_fmt=str(ap["sample_fmt"]),
-                        bytes_per_frame=int(ap["bytes_per_frame"]),
-                    )
-                    s_in = max(0, cur - seg_start_off)
-                    e_in = min(len(seg_pcm), z_end - seg_start_off)
-                    if e_in > s_in:
-                        out.extend(seg_pcm[s_in:e_in])
-                    cur = seg_start_off + e_in
+            req_aux_len = z_end - cur
 
-                is_aux_probe = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
-                if not is_aux_probe:
-                    pf_key = f"auxpf:{host_path}"
-                    ahead_tuple2: Tuple[int, ...] = ()
-                    now_ts2 = time.time()
-                    with self.lock:
-                        prev_state2 = self.audio_seq_by_file.get(pf_key)
-                        prev_s = prev_state2[0] if isinstance(prev_state2, tuple) else -99
-                        prev_ts2 = prev_state2[1] if isinstance(prev_state2, tuple) else 0.0
-                        fast_cnt2 = prev_state2[2] if isinstance(prev_state2, tuple) else 0
-                        if last_seg != prev_s:
-                            if last_seg == prev_s + 1 and (now_ts2 - prev_ts2) < 3.0:
-                                fast_cnt2 += 1
-                            elif last_seg != prev_s + 1 or (now_ts2 - prev_ts2) >= 4.0:
-                                fast_cnt2 = 0
-                            self.audio_seq_by_file[pf_key] = (last_seg, now_ts2, fast_cnt2)
-                            if fast_cnt2 >= 3:
-                                ahead_tuple2 = ()
-                            else:
-                                ahead_tuple2 = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
-                    for ahead in ahead_tuple2:
-                        ns = last_seg + ahead
-                        if ns < num_segs:
-                            self.prefetch_pool.submit(
-                                self._safe_prefetch_audio_seg,
-                                host_url,
-                                token,
-                                host_path,
-                                sig,
-                                "/api/fluid/aux-seg",
-                                "auxa",
-                                ns,
-                                int(ap["total_frames"]),
-                                int(ap["seg_frames"]),
-                                int(ap["channels"]),
-                                int(ap["sample_rate"]),
-                                str(ap["sample_fmt"]),
-                                int(ap["bytes_per_frame"]),
-                            )
-            except Exception:
-                return self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, aux_offset, count)
+            with self.lock:
+                prev_a_st = self.audio_seq_by_file.get(f"auxpf:{host_path}")
+                prev_a_seg = prev_a_st[0] if isinstance(prev_a_st, tuple) else -99
+
+            use_aux_micro_probe = (
+                num_segs >= 4
+                and (last_seg - first_seg) <= 1
+                and req_aux_len <= 589824
+                and not all(self._is_audio_seg_cached_locally("auxa", sig, s) for s in range(first_seg, last_seg + 1))
+                and (
+                    ((cur - pcm_start) + req_aux_len <= 1245184 and prev_a_seg < 0)
+                    or (first_seg >= num_segs - 2 and prev_a_seg < first_seg - 2)
+                )
+            )
+            if use_aux_micro_probe:
+                out.extend(self._read_exact_aux_micro_probe(host_url, token, host_path, sig, aux_total, cur, req_aux_len))
+                cur = z_end
+            else:
+                try:
+                    for s_idx in range(first_seg, last_seg + 1):
+                        seg_start_off = pcm_start + s_idx * seg_bytes
+                        seg_pcm = self._fetch_fluid_audio_segment(
+                            host_url=host_url,
+                            token=token,
+                            host_path=host_path,
+                            sig=sig,
+                            endpoint="/api/fluid/aux-seg",
+                            kind_tag="auxa",
+                            seg_idx=s_idx,
+                            total_frames=int(ap["total_frames"]),
+                            seg_frames=int(ap["seg_frames"]),
+                            channels=int(ap["channels"]),
+                            sample_rate=int(ap["sample_rate"]),
+                            sample_fmt=str(ap["sample_fmt"]),
+                            bytes_per_frame=int(ap["bytes_per_frame"]),
+                        )
+                        s_in = max(0, cur - seg_start_off)
+                        e_in = min(len(seg_pcm), z_end - seg_start_off)
+                        if e_in > s_in:
+                            out.extend(seg_pcm[s_in:e_in])
+                        cur = seg_start_off + e_in
+
+                    is_aux_probe = (last_seg <= 1 and count <= 131072) or (last_seg >= num_segs - 1)
+                    if not is_aux_probe:
+                        pf_key = f"auxpf:{host_path}"
+                        ahead_tuple2: Tuple[int, ...] = ()
+                        now_ts2 = time.time()
+                        with self.lock:
+                            prev_state2 = self.audio_seq_by_file.get(pf_key)
+                            prev_s = prev_state2[0] if isinstance(prev_state2, tuple) else -99
+                            prev_ts2 = prev_state2[1] if isinstance(prev_state2, tuple) else 0.0
+                            fast_cnt2 = prev_state2[2] if isinstance(prev_state2, tuple) else 0
+                            if last_seg != prev_s:
+                                if last_seg == prev_s + 1 and (now_ts2 - prev_ts2) < 3.0:
+                                    fast_cnt2 += 1
+                                elif last_seg != prev_s + 1 or (now_ts2 - prev_ts2) >= 4.0:
+                                    fast_cnt2 = 0
+                                self.audio_seq_by_file[pf_key] = (last_seg, now_ts2, fast_cnt2)
+                                if fast_cnt2 >= 3:
+                                    ahead_tuple2 = ()
+                                else:
+                                    ahead_tuple2 = (1, 2) if (last_seg == prev_s + 1 or last_seg == 0) else (1,)
+                        for ahead in ahead_tuple2:
+                            ns = last_seg + ahead
+                            if ns < num_segs:
+                                self.prefetch_pool.submit(
+                                    self._safe_prefetch_audio_seg,
+                                    host_url,
+                                    token,
+                                    host_path,
+                                    sig,
+                                    "/api/fluid/aux-seg",
+                                    "auxa",
+                                    ns,
+                                    int(ap["total_frames"]),
+                                    int(ap["seg_frames"]),
+                                    int(ap["channels"]),
+                                    int(ap["sample_rate"]),
+                                    str(ap["sample_fmt"]),
+                                    int(ap["bytes_per_frame"]),
+                                )
+                except Exception:
+                    return self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, aux_offset, count)
 
         if cur < end_aux:
             out.extend(self.read_compacted_aux_range(host_url, token, host_path, orig_size, mtime, aux_total, cur, end_aux - cur))
@@ -1755,14 +2017,28 @@ class RemoteFluidCache:
             first_gop = max(0, (cur - vid_start) // FULL_GOP_SLOT_BYTES)
             last_gop = min(num_gops - 1, (zone_end - 1 - vid_start) // FULL_GOP_SLOT_BYTES)
 
-            # 순차 재생 여부 판정 (파일 앞단 gop<8 미디어 오픈 프로브에서는 3연속 확인 전까지 프리페치 억제!)
+            # 순차 재생 여부 및 끝단(EOF) 잘림 검증 점프(cold tail jump) 판정
             should_prefetch = False
+            tail_floor = max(3, num_gops - 3)
             with self.lock:
-                prev_gop, prev_gen, prev_streak = self.seek_gen_by_file.get(host_path, (-100, 0, 0))
+                prev_seek = self.seek_gen_by_file.get(host_path)
+                prev_gop = prev_seek[0] if prev_seek is not None else -100
+                prev_gen = prev_seek[1] if prev_seek is not None else 0
+                prev_streak = prev_seek[2] if prev_seek is not None else 0
+                prev_tail_jump = bool(prev_seek[3]) if (prev_seek is not None and len(prev_seek) >= 4) else False
+
+                if num_gops >= 90 and first_gop >= tail_floor:
+                    if prev_gop < num_gops - 8:
+                        is_tail_jump = True
+                    else:
+                        is_tail_jump = prev_tail_jump
+                else:
+                    is_tail_jump = False
+
                 if first_gop == prev_gop and last_gop == prev_gop:
                     cur_gen = prev_gen
                     cur_streak = prev_streak
-                elif 0 <= (first_gop - prev_gop) <= 2 and last_gop >= prev_gop:
+                elif not is_tail_jump and 0 <= (first_gop - prev_gop) <= 2 and last_gop >= prev_gop:
                     cur_gen = prev_gen
                     cur_streak = prev_streak + 1
                     min_req_streak = 2 if last_gop < 8 else 1
@@ -1771,11 +2047,30 @@ class RemoteFluidCache:
                 else:
                     cur_gen = prev_gen + 1
                     cur_streak = 0
-                self.seek_gen_by_file[host_path] = (last_gop, cur_gen, cur_streak)
+                self.seek_gen_by_file[host_path] = (last_gop, cur_gen, cur_streak, is_tail_jump)
 
+            sig_v = self._file_sig(host_url, host_path, orig_size, mtime)
             for g_idx in range(first_gop, last_gop + 1):
                 gop_start_off = vid_start + g_idx * FULL_GOP_SLOT_BYTES
-                gop_bytes = self._fetch_padded_gop(host_url, token, host_path, plan, g_idx, is_prefetch=False)
+                gop_bytes: Optional[bytes] = None
+                # 45초(90 GOP) 이상 장편 원본의 비순차 끝단 잘림 검증(GOP N-3..N-1, 커널 512KB 클러스터 경계 포함)은
+                # 정품 VideoToolbox 프로브 프레임으로 0.02ms 로컬 즉시 응답 (네트워크 요청 0회)!
+                if (
+                    is_tail_jump
+                    and g_idx >= tail_floor
+                    and not self.is_gop_cached_locally(host_url, host_path, orig_size, mtime, g_idx)
+                ):
+                    gop_bytes = self._build_or_get_tail_probe_gop(sig_v, plan, g_idx)
+                if gop_bytes is None:
+                    gop_bytes = self._fetch_padded_gop(
+                        host_url,
+                        token,
+                        host_path,
+                        plan,
+                        g_idx,
+                        is_prefetch=False,
+                        allow_head_pair=(g_idx == 0 and prev_seek is None),
+                    )
                 s_in = max(0, cur - gop_start_off)
                 e_in = min(len(gop_bytes), zone_end - gop_start_off)
                 if e_in > s_in:
@@ -1929,6 +2224,8 @@ class HostBidirectionalFS:
         self.vpath_to_node: Dict[str, VirtualNode] = {}
         self.dir_cache: Dict[str, Tuple[float, List[VirtualNode]]] = {}
         self.dir_error_until: Dict[str, Tuple[float, Exception]] = {}
+        # parent_vpath_nfc -> {child_name_nfc: (expire_ts, VirtualNode)} — .prproj 오픈 시 참조 경로 0ms 직결 LOOKUP 맵
+        self.preloaded_children_by_dir: Dict[str, Dict[str, Tuple[float, VirtualNode]]] = {}
         self._roots_cache: Optional[Tuple[float, Dict[str, Any]]] = None
 
         self.write_buffers: Dict[bytes, Tuple[Path, bool]] = {}
@@ -1938,6 +2235,7 @@ class HostBidirectionalFS:
         self.prproj_read_cache: "collections.OrderedDict[str, Tuple[int, int, bytes]]" = collections.OrderedDict()
         self.peak_linker = RemotePeakLinker()
         self._bg_peak_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="bg_pek_link")
+        self._bg_bundle_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="bg_ph_batch")
 
         now = int(time.time())
         self.root_node = self._register_node("/", "", True, 4096, 4096, now, size_resolved=True)
@@ -1951,6 +2249,7 @@ class HostBidirectionalFS:
         with self.lock:
             self.dir_cache.clear()
             self.dir_error_until.clear()
+            self.preloaded_children_by_dir.clear()
             self.prproj_read_cache.clear()
             self.ephemeral_apple_double.clear()
             self.ephemeral_bytes.clear()
@@ -2005,12 +2304,13 @@ class HostBidirectionalFS:
             node.size_resolved = True
         self._materialize_node_peak(node)
 
-    def _materialize_node_peak(self, node: VirtualNode) -> None:
+    def _materialize_node_peak(self, node: VirtualNode, mirrored_volumes: Optional[Set[str]] = None) -> None:
         if node.is_dir or not node.size_resolved or node.is_ephemeral or node.is_synthetic_ro or not node.host_path:
             return
         try:
             mp = self.get_mount_point_fn()
             cname = node.vpath.rsplit("/", 1)[-1]
+            mv = mirrored_volumes if mirrored_volumes is not None else detect_active_volume_mirrors_for_mount(mp)
             self.peak_linker.materialize_for_resolved_node(
                 host_path=node.host_path,
                 filename=cname,
@@ -2018,7 +2318,7 @@ class HostBidirectionalFS:
                 mtime=node.mtime,
                 is_fluid_jit=node.is_fluid_candidate,
                 mount_point=mp,
-                mirrored_volumes=detect_active_volume_mirrors_for_mount(mp),
+                mirrored_volumes=mv,
                 orig_size=node.orig_size,
             )
         except Exception:
@@ -2101,7 +2401,7 @@ class HostBidirectionalFS:
         host_url, token = self.get_conn_fn()
         if not host_url:
             raise IOError("호스트 연결 정보가 없습니다.")
-        _, _, raw = self.http_pool.request(
+        _, resp_hdrs, raw = self.http_pool.request(
             host_url,
             route,
             method=method,
@@ -2110,6 +2410,8 @@ class HostBidirectionalFS:
             extra_headers=extra_headers,
             timeout=timeout,
         )
+        if resp_hdrs.get("x-bridge-codec") == "zlib":
+            raw = zlib.decompress(raw)
         return json.loads(raw.decode("utf-8"))
 
     def _sync_host_peaks_for_paths(self, host_paths: List[str], timeout: float = 20.0) -> int:
@@ -2151,6 +2453,208 @@ class HostBidirectionalFS:
         except Exception:
             return 0
 
+    def _bg_pull_project_plans_and_headers(self, targets: List[Tuple[str, int, int]]) -> None:
+        """
+        .prproj 오픈 직후 호스트 병렬 프리워머가 생성하는 영상 플랜과 가상 moov 헤더(758KB -> zlib 14KB)를
+        20개 단위 묶음으로 선행 수신하여 Premiere 리링크 직렬 왕복을 0ms 로컬 캐시 히트로 전환한다.
+        """
+        if not targets:
+            return
+        host_url, _ = self.get_conn_fn()
+        if not host_url:
+            return
+        pending: List[Tuple[str, int, int]] = []
+        for hp, osz, omt in targets:
+            if (
+                self.fluid_cache.peek_cached_video_plan(host_url, hp, osz, omt) is None
+                or not self.fluid_cache.has_local_video_header(host_url, hp, osz, omt)
+            ):
+                pending.append((hp, osz, omt))
+        if not pending:
+            return
+
+        meta_by_nfc = {unicodedata.normalize("NFC", hp): (hp, osz, omt) for hp, osz, omt in pending}
+        for idx in range(0, len(pending), 20):
+            chunk = pending[idx : idx + 20]
+            try:
+                res = self._host_json(
+                    "/api/fluid/plan-header-batch",
+                    method="POST",
+                    body=json.dumps({"paths": [c[0] for c in chunk], "include_headers": True}).encode("utf-8"),
+                    timeout=35.0,
+                )
+            except Exception:
+                return
+            items = res.get("items") or {}
+            for norm_k, info in items.items():
+                orig_meta = meta_by_nfc.get(unicodedata.normalize("NFC", norm_k))
+                if not orig_meta:
+                    continue
+                hp_orig, osz, omt = orig_meta
+                pl = info.get("plan")
+                if pl:
+                    self.fluid_cache.ingest_preloaded_video_plan(host_url, hp_orig, osz, omt, pl, save_disk=True)
+                hb64 = info.get("header_b64") or ""
+                if hb64:
+                    try:
+                        self.fluid_cache.ingest_preloaded_video_header(
+                            host_url, hp_orig, osz, omt, base64.b64decode(hb64), save_disk=True
+                        )
+                    except Exception:
+                        pass
+
+    def _prime_project_open_bundle(self, all_host_paths: List[str]) -> bool:
+        """
+        .prproj 오픈 시 단 1회의 압축 번들 호출(/api/fluid/project-open-bundle)로
+        1) 프로젝트가 참조하는 모든 상위 폴더 트리(~140개)
+        2) 호스트 피크파일 인덱스(.pek -> .mcdb)
+        3) 기캐시된 모든 영상/WAV 가상 플랜
+        을 일괄 적재하여 리링크 시 발생하던 1,000+회 직렬 네트워크 왕복을 제거한다.
+        """
+        if not all_host_paths:
+            return False
+        host_url, _ = self.get_conn_fn()
+        if not host_url:
+            return False
+        try:
+            bundle = self._host_json(
+                "/api/fluid/project-open-bundle",
+                method="POST",
+                body=json.dumps({"paths": all_host_paths[:1800]}).encode("utf-8"),
+                timeout=35.0,
+            )
+            if not bundle.get("ok"):
+                return False
+        except Exception:
+            return False
+
+        now = time.time()
+        ts_int = int(now)
+        mp = self.get_mount_point_fn()
+        mirrored = detect_active_volume_mirrors_for_mount(mp)
+
+        roots_info = bundle.get("roots")
+        if isinstance(roots_info, dict) and roots_info.get("ok"):
+            with self.lock:
+                self._roots_cache = (now, roots_info)
+            h_user = roots_info.get("host_user") or "admin"
+            h_home = roots_info.get("host_home") or f"/Users/{h_user}"
+            u_node = self._register_node(f"/Users/{h_user}", h_home, True, 4096, 4096, ts_int, size_resolved=True)
+            vol_children: List[VirtualNode] = []
+            for r in roots_info.get("roots", []):
+                rpath = r.get("path", "")
+                if rpath.startswith("/Volumes/"):
+                    vname = Path(rpath).name
+                    vol_children.append(
+                        self._register_node(f"/Volumes/{vname}", rpath, True, 4096, 4096, ts_int, size_resolved=True)
+                    )
+            with self.lock:
+                self.dir_cache["/Users"] = (now + 135.0, [u_node])
+                if vol_children:
+                    self.dir_cache["/Volumes"] = (now + 135.0, vol_children)
+
+        peaks_list = bundle.get("peaks") or []
+        if peaks_list:
+            self.peak_linker.apply_peak_index_entries(peaks_list, mp, mirrored)
+
+        vplans_nfc: Dict[str, Dict[str, Any]] = {
+            unicodedata.normalize("NFC", k): v for k, v in (bundle.get("video_plans") or {}).items()
+        }
+        wplans_nfc: Dict[str, Dict[str, Any]] = {
+            unicodedata.normalize("NFC", k): v for k, v in (bundle.get("wav_plans") or {}).items()
+        }
+
+        files_list: List[Dict[str, Any]] = bundle.get("files") or []
+        bg_ph_targets: List[Tuple[str, int, int]] = []
+        expire_ts = now + 240.0
+
+        def _put_preloaded(parent_vp: str, child_name: str, nd: VirtualNode) -> None:
+            p_nfc = unicodedata.normalize("NFC", parent_vp.rstrip("/") or "/")
+            c_nfc = unicodedata.normalize("NFC", child_name)
+            with self.lock:
+                self.preloaded_children_by_dir.setdefault(p_nfc, {})[c_nfc] = (expire_ts, nd)
+
+        for finfo in files_list:
+            actual_hp = str(finfo.get("path") or "").strip()
+            if not actual_hp or not actual_hp.startswith("/"):
+                continue
+            hp_nfc = unicodedata.normalize("NFC", actual_hp)
+            orig_sz = int(finfo.get("size") or 0)
+            mt = int(finfo.get("mtime") or ts_int)
+            is_d = bool(finfo.get("is_dir"))
+
+            parts = [pt for pt in actual_hp.split("/") if pt]
+            if len(parts) < 2:
+                continue
+
+            # 상위 모든 중간 디렉토리 노드를 0ms LOOKUP 테이블에 등록
+            cur_vp = ""
+            for seg in parts[:-1]:
+                parent_vp = cur_vp or "/"
+                cur_vp = f"{cur_vp}/{seg}"
+                if cur_vp in {"/Volumes", "/Users"}:
+                    continue
+                d_nd = self._register_node(cur_vp, cur_vp, True, 4096, 4096, ts_int, size_resolved=True)
+                _put_preloaded(parent_vp, seg, d_nd)
+
+            leaf_name = parts[-1]
+            parent_vp = cur_vp or "/"
+            leaf_vp = f"{cur_vp}/{leaf_name}"
+
+            if not is_d and hp_nfc in wplans_nfc:
+                self.fluid_cache.ingest_preloaded_wav_plan(host_url, actual_hp, orig_sz, mt, wplans_nfc[hp_nfc])
+
+            is_cand = self._is_fluid_video_candidate(leaf_name, is_d, orig_sz)
+            disp_sz = orig_sz
+            resolved = True
+
+            if leaf_name.lower().endswith(".prproj"):
+                disp_sz = compute_deterministic_prproj_virtual_size(orig_sz)
+                resolved = True
+            elif is_cand:
+                pre_pl = vplans_nfc.get(hp_nfc)
+                if pre_pl is not None:
+                    self.fluid_cache.ingest_preloaded_video_plan(host_url, actual_hp, orig_sz, mt, pre_pl, save_disk=False)
+                    cached_plan = pre_pl
+                else:
+                    cached_plan = self.fluid_cache.peek_cached_video_plan(host_url, actual_hp, orig_sz, mt)
+                if cached_plan is not None:
+                    disp_sz = int(cached_plan.get("virtual_size") or orig_sz)
+                    is_cand = cached_plan.get("mode") == "fluid_jit"
+                    resolved = True
+                    if is_cand and not self.fluid_cache.has_local_video_header(host_url, actual_hp, orig_sz, mt):
+                        bg_ph_targets.append((actual_hp, orig_sz, mt))
+                else:
+                    resolved = False
+                    bg_ph_targets.append((actual_hp, orig_sz, mt))
+
+            reg_node = self._register_node(
+                leaf_vp,
+                actual_hp,
+                is_d,
+                orig_sz,
+                disp_sz,
+                mt,
+                is_fluid=is_cand,
+                size_resolved=resolved,
+            )
+            _put_preloaded(parent_vp, leaf_name, reg_node)
+            if resolved and not is_d and self.peak_linker.has_deferred(actual_hp):
+                self._materialize_node_peak(reg_node, mirrored_volumes=mirrored)
+
+        with self.lock:
+            existing_nodes = [
+                nd
+                for nd in self.vpath_to_node.values()
+                if not nd.is_dir and nd.size_resolved and nd.host_path and self.peak_linker.has_deferred(nd.host_path)
+            ]
+        for nd in existing_nodes:
+            self._materialize_node_peak(nd, mirrored_volumes=mirrored)
+
+        if bg_ph_targets:
+            self._bg_bundle_pool.submit(self._bg_pull_project_plans_and_headers, bg_ph_targets)
+        return True
+
     def _load_translated_prproj(
         self, host_path: str, orig_size: int, mtime: int, target_virtual_size: int = 0
     ) -> bytes:
@@ -2169,10 +2673,13 @@ class HostBidirectionalFS:
             host_url, token = self.get_conn_fn()
             q = urllib.parse.urlencode({"path": host_path})
             _, _, raw = self.http_pool.request(host_url, f"/api/fs/stream?{q}", token=token, timeout=25.0)
-            # Premiere Pro가 .prproj 읽기를 마치고 미디어를 열기 직전에 호스트 피크파일 인덱스(.mcdb)를 선행 연결!
-            media_paths = extract_prproj_media_host_paths(raw)
-            if media_paths:
-                self._sync_host_peaks_for_paths(media_paths, timeout=22.0)
+            # .prproj 오픈 시 폴더 트리 + 피크파일(.mcdb) + 가상 컨테이너 플랜을 단일 압축 번들로 일괄 선행 적재!
+            all_paths = extract_prproj_all_host_paths(raw)
+            if all_paths:
+                if not self._prime_project_open_bundle(all_paths):
+                    media_only = [p for p in all_paths if Path(p).suffix.lower() in PEAK_CAPABLE_EXTENSIONS]
+                    if media_only:
+                        self._sync_host_peaks_for_paths(media_only, timeout=22.0)
             mp = self.get_mount_point_fn()
             translated = translate_prproj_bytes_on_read(
                 raw,
@@ -2387,15 +2894,30 @@ class HostBidirectionalFS:
         if name in MACOS_JUNK_NAMES or name.startswith(MACOS_JUNK_PREFIXES):
             return None
 
-        # 4) 디렉토리 목록에서 매칭 (이미 전체 엔트리를 가져왔으므로 미매칭 시 불필요한 원격 /api/fs/stat 재요청을 하지 않음!)
+        # 4) .prproj 오픈 시 선행 적재된 에셋/상위폴더 맵에서 0ms 직결 매칭 (수천 개 비참조 형제 파일이 있는 폴더의 /api/fs/list 호출 생략!)
         target_nfc = unicodedata.normalize("NFC", name)
-        children = self.list_dir(dir_node)
         matched: Optional[VirtualNode] = None
-        for ch in children:
-            cname = ch.vpath.rsplit("/", 1)[-1]
-            if cname == name or unicodedata.normalize("NFC", cname) == target_nfc:
-                matched = ch
-                break
+        has_fresh_dir_cache = False
+        now_lkp = time.time()
+        dir_vp_nfc = unicodedata.normalize("NFC", dir_node.vpath.rstrip("/") or "/")
+        with self.lock:
+            dc_hit = self.dir_cache.get(dir_node.vpath)
+            if dc_hit and (now_lkp - dc_hit[0]) < DIR_CACHE_TTL_SEC:
+                has_fresh_dir_cache = True
+            else:
+                pre_map = self.preloaded_children_by_dir.get(dir_vp_nfc)
+                if pre_map:
+                    pre_item = pre_map.get(target_nfc)
+                    if pre_item and pre_item[0] > now_lkp:
+                        matched = pre_item[1]
+
+        if matched is None:
+            children = self.list_dir(dir_node)
+            for ch in children:
+                cname = ch.vpath.rsplit("/", 1)[-1]
+                if cname == name or unicodedata.normalize("NFC", cname) == target_nfc:
+                    matched = ch
+                    break
 
         # 숨김 점(.)으로 시작하는 실제 폴더/파일(list_dir에서 기본 숨김 처리된 항목)만 예외적으로 1회 stat 조회 후 캐싱
         if matched is None and name.startswith(".") and dir_node.vpath not in {"/", "/Volumes", "/Users"}:
@@ -2548,23 +3070,31 @@ class HostBidirectionalFS:
         return stg
 
     def _upsert_dir_cache_child(self, dir_vpath: str, child: VirtualNode) -> None:
+        cname = child.vpath.rsplit("/", 1)[-1]
+        p_nfc = unicodedata.normalize("NFC", dir_vpath.rstrip("/") or "/")
+        c_nfc = unicodedata.normalize("NFC", cname)
         with self.lock:
+            if p_nfc in self.preloaded_children_by_dir:
+                self.preloaded_children_by_dir[p_nfc][c_nfc] = (time.time() + 240.0, child)
             cached = self.dir_cache.get(dir_vpath)
             if not cached:
                 return
             ts, items = cached
-            cname = child.vpath.rsplit("/", 1)[-1]
             filtered = [x for x in items if x.vpath.rsplit("/", 1)[-1] != cname]
             filtered.append(child)
             self.dir_cache[dir_vpath] = (ts, filtered)
 
     def _remove_dir_cache_child(self, dir_vpath: str, name: str) -> None:
+        target_nfc = unicodedata.normalize("NFC", name)
+        p_nfc = unicodedata.normalize("NFC", dir_vpath.rstrip("/") or "/")
         with self.lock:
+            pre_map = self.preloaded_children_by_dir.get(p_nfc)
+            if pre_map:
+                pre_map.pop(target_nfc, None)
             cached = self.dir_cache.get(dir_vpath)
             if not cached:
                 return
             ts, items = cached
-            target_nfc = unicodedata.normalize("NFC", name)
             filtered = [
                 x
                 for x in items
@@ -3387,13 +3917,13 @@ class LocalLoopbackNFSServer:
             w.pack_uint(NFS3_OK)
             self._pack_post_op_attr(w, node or self.vfs.root_node)
             io_sz = 131072
-            w.pack_uint(1048576)
             w.pack_uint(io_sz)
-            w.pack_uint(4096)
-            w.pack_uint(1048576)
             w.pack_uint(io_sz)
             w.pack_uint(4096)
             w.pack_uint(io_sz)
+            w.pack_uint(io_sz)
+            w.pack_uint(4096)
+            w.pack_uint(32768)
             w.pack_uint64(0x7FFFFFFFFFFFFFFF)
             w.pack_uint(1)
             w.pack_uint(0)
@@ -3533,19 +4063,13 @@ class VirtualDriveManager:
             opts_candidates = [
                 (
                     f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
-                    f"nolocks,locallocks,rsize=524288,wsize=524288,readahead=0,"
-                    f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
-                    f"intr,timeo=600,retrans=5,noatime"
-                ),
-                (
-                    f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
                     f"nolocks,locallocks,rsize=131072,wsize=131072,readahead=0,"
                     f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
                     f"intr,timeo=600,retrans=5,noatime"
                 ),
                 (
                     f"rw,vers=3,tcp,port={nfs_srv.port},mountport={nfs_srv.port},"
-                    f"nolocks,locallocks,rsize=131072,wsize=131072,"
+                    f"nolocks,locallocks,rsize=131072,wsize=131072,readahead=0,"
                     f"acregmin=30,acregmax=120,acdirmin=20,acdirmax=90,"
                     f"intr,timeo=600,retrans=5"
                 ),

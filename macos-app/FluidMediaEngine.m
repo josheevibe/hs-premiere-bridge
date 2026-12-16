@@ -34,6 +34,8 @@
 @property (nonatomic, strong) NSMutableArray<EncodedFrameItem *> *currentFrames;
 @property (nonatomic, strong) NSData *sps;
 @property (nonatomic, strong) NSData *pps;
+@property (nonatomic, strong) NSData *blankIdrAvcc;
+@property (nonatomic, strong) NSData *blankPAvcc;
 @property (nonatomic, strong) NSLock *lock;
 @end
 
@@ -240,12 +242,17 @@ static FluidSessionContext *getOrCreateWarmEncoder(int32_t width, int32_t height
     return ctx;
 }
 
+static NSMutableDictionary<NSString *, AVURLAsset *> *gAssetCache = nil;
+static NSMutableArray<NSString *> *gAssetLRU = nil;
+static NSMutableArray<WarmReaderStream *> *gReaderStreams = nil;
+static int64_t gPtsMonotonicCounter = 1000;
+
 static NSDictionary *extractCanonicalSPSAndPPS(int32_t width, int32_t height, double fps) {
-    FluidSessionContext *ctx = getOrCreateWarmEncoder(width, height, fps, 3000000);
+    FluidSessionContext *ctx = getOrCreateWarmEncoder(width, height, fps, 1500000);
     if (!ctx) {
         return @{@"ok": @NO, @"error": @"Failed to initialize VideoToolbox hardware encoder"};
     }
-    if (!ctx.sps || !ctx.pps) {
+    if (!ctx.sps || !ctx.pps || !ctx.blankIdrAvcc || !ctx.blankPAvcc) {
         CVPixelBufferRef px = NULL;
         NSDictionary *attrs = @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{}};
         if (CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, (__bridge CFDictionaryRef)attrs, &px) == kCVReturnSuccess && px) {
@@ -256,10 +263,35 @@ static NSDictionary *extractCanonicalSPSAndPPS(int32_t width, int32_t height, do
             }
             CVPixelBufferUnlockBaseAddress(px, 0);
 
-            NSDictionary *props = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
-            VTCompressionSessionEncodeFrame(ctx.session, px, CMTimeMake(0, 30000), CMTimeMake(1001, 30000), (__bridge CFDictionaryRef)props, (void *)0, NULL);
+            [ctx.lock lock];
+            [ctx.currentFrames removeAllObjects];
+            [ctx.lock unlock];
+
+            NSDictionary *idrProps = @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES};
+            CMTime pts0 = CMTimeMake(gPtsMonotonicCounter * 1001, 30000);
+            gPtsMonotonicCounter++;
+            VTCompressionSessionEncodeFrame(ctx.session, px, pts0, CMTimeMake(1001, 30000), (__bridge CFDictionaryRef)idrProps, (void *)0, NULL);
+
+            CMTime pts1 = CMTimeMake(gPtsMonotonicCounter * 1001, 30000);
+            gPtsMonotonicCounter++;
+            VTCompressionSessionEncodeFrame(ctx.session, px, pts1, CMTimeMake(1001, 30000), NULL, (void *)1, NULL);
+
             VTCompressionSessionCompleteFrames(ctx.session, kCMTimeInvalid);
             CVPixelBufferRelease(px);
+
+            [ctx.lock lock];
+            for (EncodedFrameItem *it in ctx.currentFrames) {
+                if (it.index == 0 && it.avccData.length > 0) {
+                    ctx.blankIdrAvcc = it.avccData;
+                } else if (it.index == 1 && it.avccData.length > 0) {
+                    ctx.blankPAvcc = it.avccData;
+                }
+            }
+            if (ctx.blankIdrAvcc && !ctx.blankPAvcc) {
+                ctx.blankPAvcc = ctx.blankIdrAvcc;
+            }
+            [ctx.currentFrames removeAllObjects];
+            [ctx.lock unlock];
         }
     }
     if (!ctx.sps || !ctx.pps) {
@@ -269,15 +301,12 @@ static NSDictionary *extractCanonicalSPSAndPPS(int32_t width, int32_t height, do
         @"ok": @YES,
         @"sps_b64": [ctx.sps base64EncodedStringWithOptions:0],
         @"pps_b64": [ctx.pps base64EncodedStringWithOptions:0],
+        @"probe_idr_b64": ctx.blankIdrAvcc ? [ctx.blankIdrAvcc base64EncodedStringWithOptions:0] : @"",
+        @"probe_p_b64": ctx.blankPAvcc ? [ctx.blankPAvcc base64EncodedStringWithOptions:0] : @"",
         @"width": @(width),
         @"height": @(height)
     };
 }
-
-static NSMutableDictionary<NSString *, AVURLAsset *> *gAssetCache = nil;
-static NSMutableArray<NSString *> *gAssetLRU = nil;
-static NSMutableArray<WarmReaderStream *> *gReaderStreams = nil;
-static int64_t gPtsMonotonicCounter = 1000;
 
 static AVURLAsset *getCachedAsset(NSString *path) {
     if (!gAssetCache) {

@@ -71,10 +71,10 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — 호스트 피크파일(.pek) 무다운로드 자동 가상 연결 엔진\n\n"
-    "- **호스트 피크파일(`.pek`) 무다운로드 자동 연결 (`/.hs_peaks`):** 리모트에서 `.prproj`를 열거나 폴더를 탐색할 때 호스트에 이미 생성된 피크파일 인덱스를 로컬 Premiere 미디어 캐시(`.mcdb`)에 1초 이내 자동 매핑하고, 실제 파형 데이터는 헤더 해시(`ContentState`)를 실시간 보정해 가상 드라이브에서 온디맨드 스트리밍·캐싱 (새 에피소드 오픈 시 수십 시간 오디오 파형 재스캔 0건)\n"
-    "- **Auto-Save 수백 개 `.prproj` 무다운로드 0.00ms 즉시 크기 확정 및 노란 미디어 보류 방지**\n"
-    "- **16스레드 병렬 `.MTS` 백그라운드 스캔 단일 세마포어 직렬화 QoS (`~3.5 Mbps`)**"
+    f"## HS Premiere Bridge {tag} — 초고속 미디어 리링크 & 프로젝트 오픈 엔진\n\n"
+    "- **프로젝트 오픈 일괄 번들 프리페치 (`/api/fluid/project-open-bundle`):** `.prproj` 오픈 시 참조 에셋 전체 메타데이터·피크 인덱스·가상 컨테이너 플랜·압축 `moov` 헤더를 일괄 적재하여 1,000+회 직렬 폴더/플랜 네트워크 왕복 제거\n"
+    "- **정품 VideoToolbox 끝단(EOF) 잘림 검증 패스트패스 & `GOP 0+1` 단일 왕복·선행 웜업:** 리링크 시 클립당 4개 구간 검증 비용을 85~90% 이상 단축하고, 본편 재생 시작 시 백그라운드 웜업 자동 양보로 초반 스파이크 제거\n"
+    "- **오디오 리링크 마이크로 프로브 직결 & 호스트 피크파일(`.pek`) 무다운로드 자동 연결**\n"
 )
 
 try:

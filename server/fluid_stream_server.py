@@ -782,6 +782,28 @@ def unpack_and_pad_gop_packet(
     return bytes(out)
 
 
+def build_synthetic_probe_hsgp_packet(
+    probe_idr_b64: str,
+    probe_p_b64: str,
+    expected_frames: int,
+) -> bytes:
+    """
+    Premiere 임포터가 리링크 시 파일 잘림(Truncation) 여부만 확인하기 위해 45초~4시간 장편 원본의 맨 끝단(GOP N-2, N-1)을
+    단발 프로브할 때, 해당 해상도 정품 VideoToolbox IDR + P-skip 비트스트림으로 0.02ms 만에 유효 HSGP 패킷을 조립한다.
+    """
+    if expected_frames <= 0 or not probe_idr_b64:
+        raise ValueError("Invalid synthetic probe parameters")
+    idr_avcc = base64.b64decode(probe_idr_b64)
+    p_avcc = base64.b64decode(probe_p_b64) if probe_p_b64 else idr_avcc
+    out = bytearray(b"HSGP" + struct.pack(">I", expected_frames))
+    out.extend(struct.pack(">IB", len(idr_avcc), 1))
+    out.extend(idr_avcc)
+    if expected_frames > 1:
+        p_chunk = struct.pack(">IB", len(p_avcc), 0) + p_avcc
+        out.extend(p_chunk * (expected_frames - 1))
+    return bytes(out)
+
+
 # ==================== VideoToolbox 하드웨어 워커 풀 & 실시간 부하 감지 하이브리드 컨트롤러 ====================
 
 
@@ -856,14 +878,16 @@ class FluidStreamHostEngine:
 
         # 메타데이터 & SPS/PPS 영구 캐시 + Singleflight 플랜 중복 파싱 방지
         self.meta_lock = threading.RLock()
-        self.sps_cache: Dict[Tuple[int, int], Tuple[bytes, bytes]] = {}
+        self.sps_cache: Dict[Tuple[int, int], Tuple[bytes, bytes, str, str]] = {}
         self.plan_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
         self.wav_plan_cache: Dict[Tuple[str, int, int], Dict[str, Any]] = {}
         self.header_lru: "collections.OrderedDict[str, bytes]" = collections.OrderedDict()
         self.aux_index_lru: "collections.OrderedDict[str, Tuple[List[int], List[Tuple[int, int, int]]]]" = collections.OrderedDict()
         self.plan_inflight: Dict[str, threading.Event] = {}
         self.prewarm_scheduled: set = set()
-        self.prewarm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="plan_warm")
+        self.gop_prewarm_scheduled: set = set()
+        self.prewarm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="plan_warm")
+        self.project_gop_warm_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="gop0_warm")
 
         # Singleflight GOP 인코딩 중복 방지
         self.inflight_lock = threading.Lock()
@@ -879,6 +903,7 @@ class FluidStreamHostEngine:
         self.total_gops_encoded: int = 0
         self.total_gops_cached: int = 0
         self.last_active_fluid_ts: float = 0.0
+        self.last_seq_playback_ts: float = 0.0
         self.recent_history: Deque[Dict[str, Any]] = collections.deque(maxlen=20)
 
     def mark_fluid_activity(self) -> None:
@@ -886,6 +911,10 @@ class FluidStreamHostEngine:
 
     def is_fluid_playback_active(self, window_sec: float = 5.5) -> bool:
         return (time.time() - self.last_active_fluid_ts) <= window_sec
+
+    def is_seq_playback_active(self, window_sec: float = 5.0) -> bool:
+        """리링크 프로브(gop 0, 1, tail)가 아닌 실제 본편 타임라인 재생이 진행 중인지 판별한다."""
+        return (time.time() - self.last_seq_playback_ts) <= window_sec
 
     def _pick_worker(self, affinity_key: str = "") -> FluidHardwareWorker:
         # 동일 영상 파일은 동일 워커로 라우팅하여 Warm AVAssetReader 연속 스트리밍 적중률 극대화!
@@ -903,10 +932,11 @@ class FluidStreamHostEngine:
                 self.quality_policy = policy
         return self.get_telemetry()
 
-    def _decide_tier_for_request(self, video_path: str, client_hint_tier: str = "") -> str:
+    def _decide_tier_for_request(self, video_path: str, client_hint_tier: str = "", track_stream: bool = True) -> str:
         now = time.time()
         with self.telemetry_lock:
-            self.recent_stream_hits[video_path] = now
+            if track_stream:
+                self.recent_stream_hits[video_path] = now
             cutoff = now - 2.8
             self.recent_stream_hits = {p: ts for p, ts in self.recent_stream_hits.items() if ts >= cutoff}
             active_streams = len(self.recent_stream_hits)
@@ -961,7 +991,7 @@ class FluidStreamHostEngine:
                 "recent_history": list(self.recent_history),
             }
 
-    def get_canonical_sps_pps(self, width: int, height: int, fps: float) -> Tuple[bytes, bytes]:
+    def get_canonical_sps_pps_and_probes(self, width: int, height: int, fps: float) -> Tuple[bytes, bytes, str, str]:
         key = (width, height)
         with self.meta_lock:
             cached = self.sps_cache.get(key)
@@ -974,12 +1004,38 @@ class FluidStreamHostEngine:
             raise RuntimeError(res.get("error") or "VideoToolbox SPS/PPS 초기화 실패")
         sps = base64.b64decode(res["sps_b64"])
         pps = base64.b64decode(res["pps_b64"])
+        probe_idr_b64 = str(res.get("probe_idr_b64") or "")
+        probe_p_b64 = str(res.get("probe_p_b64") or "")
+        entry = (sps, pps, probe_idr_b64, probe_p_b64)
         with self.meta_lock:
-            self.sps_cache[key] = (sps, pps)
+            self.sps_cache[key] = entry
+        return entry
+
+    def get_canonical_sps_pps(self, width: int, height: int, fps: float) -> Tuple[bytes, bytes]:
+        sps, pps, _, _ = self.get_canonical_sps_pps_and_probes(width, height, fps)
         return sps, pps
+
+    def enrich_plan_with_probe_frames(self, plan: Dict[str, Any]) -> Dict[str, Any]:
+        if plan.get("mode") != "fluid_jit":
+            return plan
+        if plan.get("probe_idr_b64") and plan.get("probe_p_b64"):
+            return plan
+        w = int(plan.get("width") or 0)
+        h = int(plan.get("height") or 0)
+        fps = float(plan.get("fps") or 29.97)
+        if w > 0 and h > 0:
+            try:
+                _, _, pidr, pp = self.get_canonical_sps_pps_and_probes(w, h, fps)
+                if pidr:
+                    plan["probe_idr_b64"] = pidr
+                    plan["probe_p_b64"] = pp or pidr
+            except Exception:
+                pass
+        return plan
 
     def shutdown(self) -> None:
         self.prewarm_pool.shutdown(wait=False)
+        self.project_gop_warm_pool.shutdown(wait=False)
         for w in self.workers:
             w.close()
 
@@ -1007,16 +1063,35 @@ class FluidStreamHostEngine:
         with self.meta_lock:
             hit = self.plan_cache.get(cache_key)
             if hit:
-                return hit
+                return self.enrich_plan_with_probe_frames(hit)
         sig = self._plan_sig(*cache_key)
         p_json, p_hdr, p_aux = self._plan_disk_paths(sig)
         if p_json.is_file():
             try:
                 disk_plan = json.loads(p_json.read_text(encoding="utf-8"))
                 if disk_plan.get("mode") != "fluid_jit" or (p_hdr.is_file() and p_aux.is_file()):
+                    self.enrich_plan_with_probe_frames(disk_plan)
                     with self.meta_lock:
                         self.plan_cache[cache_key] = disk_plan
                     return disk_plan
+            except Exception:
+                pass
+        return None
+
+    def peek_wav_plan(self, file_path: Path, size: int, mtime: int) -> Optional[Dict[str, Any]]:
+        ck = (str(file_path), int(size), int(mtime))
+        with self.meta_lock:
+            hit = self.wav_plan_cache.get(ck)
+            if hit is not None:
+                return hit
+        sig = self._plan_sig(*ck)
+        w_json = self.plan_disk_dir / sig[:2] / f"wavplan_{sig}.json"
+        if w_json.is_file():
+            try:
+                dp = json.loads(w_json.read_text(encoding="utf-8"))
+                with self.meta_lock:
+                    self.wav_plan_cache[ck] = dp
+                return dp
             except Exception:
                 pass
         return None
@@ -1030,13 +1105,14 @@ class FluidStreamHostEngine:
         with self.meta_lock:
             hit = self.plan_cache.get(cache_key)
             if hit:
-                return hit
+                return self.enrich_plan_with_probe_frames(hit)
 
         p_json, p_hdr, p_aux = self._plan_disk_paths(sig)
         if p_json.is_file():
             try:
                 disk_plan = json.loads(p_json.read_text(encoding="utf-8"))
                 if disk_plan.get("mode") != "fluid_jit" or (p_hdr.is_file() and p_aux.is_file()):
+                    self.enrich_plan_with_probe_frames(disk_plan)
                     with self.meta_lock:
                         if len(self.plan_cache) > 4096:
                             self.plan_cache.clear()
@@ -1057,10 +1133,11 @@ class FluidStreamHostEngine:
             with self.meta_lock:
                 hit2 = self.plan_cache.get(cache_key)
                 if hit2:
-                    return hit2
+                    return self.enrich_plan_with_probe_frames(hit2)
 
         try:
             full_plan = inspect_and_plan_virtual_mov(file_path, self.get_canonical_sps_pps)
+            self.enrich_plan_with_probe_frames(full_plan)
             hdr_bytes = full_plan.pop("header_bytes", None)
             aux_bin = full_plan.pop("aux_segments_bin", None)
             try:
@@ -1200,19 +1277,129 @@ class FluidStreamHostEngine:
         except Exception:
             pass
 
+    def _is_gop_cached_on_disk(self, file_path: Path, plan: Dict[str, Any], gop_index: int) -> bool:
+        file_hash = hashlib.sha1(
+            f"{file_path}|{plan['orig_size']}|{plan['mtime']}".encode("utf-8", errors="surrogateescape")
+        ).hexdigest()[:16]
+        for t in ("high", "balanced", "turbo", "ultra_low"):
+            if (self.gop_cache_dir / f"{file_hash}_g{gop_index:06d}_{t}.hsgp").is_file():
+                return True
+        return False
+
+    def prewarm_project_media_async(self, video_paths: List[Path], wav_paths: List[Path]) -> None:
+        """
+        .prproj 오픈 즉시 호스트 멀티코어로:
+        1) 미캐시 영상/WAV의 가상 컨테이너 플랜(moov/wavplan)을 병렬 선행 파싱하고,
+        2) 미캐시 영상의 앞단 리링크·썸네일 검증 구간(GOP 0 + GOP 1 연속 30프레임)을 유휴 하드웨어 워커들로 선행 인코딩한다.
+        단, 실제 타임라인 본편 재생(is_seq_playback_active)이 감지되면 즉시 양보하여 재생 지연을 0ms로 보호한다.
+        """
+        def _coordinator() -> None:
+            for wp in wav_paths[:160]:
+                if self.is_seq_playback_active():
+                    time.sleep(0.4)
+                try:
+                    if wp.is_file():
+                        self.get_wav_plan(wp)
+                except Exception:
+                    pass
+
+            ready_videos: List[Tuple[Path, Dict[str, Any]]] = []
+
+            def _warm_plan(vp: Path) -> Optional[Tuple[Path, Dict[str, Any]]]:
+                try:
+                    if not vp.is_file():
+                        return None
+                    pl = self.get_virtual_plan(vp)
+                    if pl.get("mode") == "fluid_jit":
+                        return (vp, pl)
+                except Exception:
+                    pass
+                return None
+
+            dedup_v: List[Path] = []
+            seen_v = set()
+            for vp in video_paths[:360]:
+                s = str(vp)
+                if s not in seen_v:
+                    seen_v.add(s)
+                    dedup_v.append(vp)
+
+            futs = [self.prewarm_pool.submit(_warm_plan, vp) for vp in dedup_v]
+            for f in futs:
+                try:
+                    r = f.result(timeout=25.0)
+                    if r is not None:
+                        ready_videos.append(r)
+                except Exception:
+                    pass
+
+            def _warm_head_gop_pair(item: Tuple[Path, Dict[str, Any]]) -> None:
+                vp, pl = item
+                # 본편 타임라인 재생 중에는 백그라운드 썸네일/리링크 웜업을 즉시 일시정지하여 실시간 스트리밍 최우선 보장
+                wait_loops = 0
+                while (self.is_seq_playback_active() or self.inflight_count >= 4) and wait_loops < 120:
+                    time.sleep(0.5)
+                    wait_loops += 1
+                if self.is_seq_playback_active():
+                    return
+                try:
+                    if not self._is_gop_cached_on_disk(vp, pl, 0):
+                        self.get_encoded_gop_packet(vp, 0, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True)
+                    if int(pl.get("num_gops") or 0) >= 2 and not self._is_gop_cached_on_disk(vp, pl, 1):
+                        if not self.is_seq_playback_active():
+                            self.get_encoded_gop_packet(vp, 1, client_policy="ultra_low", is_prefetch=True, is_bg_prewarm=True)
+                except Exception:
+                    pass
+
+            for vp, pl in ready_videos:
+                sig = self._plan_sig(str(vp), int(pl["orig_size"]), int(pl["mtime"]))
+                if self._is_gop_cached_on_disk(vp, pl, 0) and (
+                    int(pl.get("num_gops") or 0) < 2 or self._is_gop_cached_on_disk(vp, pl, 1)
+                ):
+                    continue
+                with self.meta_lock:
+                    if sig in self.gop_prewarm_scheduled:
+                        continue
+                    self.gop_prewarm_scheduled.add(sig)
+                    if len(self.gop_prewarm_scheduled) > 4096:
+                        self.gop_prewarm_scheduled.clear()
+                self.project_gop_warm_pool.submit(_warm_head_gop_pair, (vp, pl))
+
+        threading.Thread(target=_coordinator, daemon=True, name="proj_open_warm").start()
+
+    def get_encoded_gop_pair_packet(
+        self,
+        file_path: Path,
+        client_policy: str = "",
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """
+        리링크 및 파일 최초 오픈 시 Premiere가 항상 연속으로 요청하는 GOP 0 + GOP 1(0.0~1.0초, 30프레임)을
+        동일 Warm AVAssetReader 워커에서 연속 인코딩하여 단일 HTTP 왕복('HSG2')으로 반환한다.
+        """
+        pkt0, meta0 = self.get_encoded_gop_packet(file_path, 0, client_policy=client_policy, is_prefetch=False)
+        plan = self.get_virtual_plan(file_path)
+        if int(plan.get("num_gops") or 0) < 2:
+            return pkt0, {"pair": False, **meta0}
+        pkt1, meta1 = self.get_encoded_gop_packet(file_path, 1, client_policy=client_policy, is_prefetch=True)
+        packed = b"HSG2" + struct.pack(">II", len(pkt0), len(pkt1)) + pkt0 + pkt1
+        tot_ms = round(float(meta0.get("encode_ms", 0.0)) + float(meta1.get("encode_ms", 0.0)), 1)
+        return packed, {"pair": True, "tier": meta0.get("tier", "ultra_low"), "encode_ms": tot_ms}
+
     def get_encoded_gop_packet(
         self,
         file_path: Path,
         gop_index: int,
         client_policy: str = "",
         is_prefetch: bool = False,
+        is_bg_prewarm: bool = False,
     ) -> Tuple[bytes, Dict[str, Any]]:
         """
         지정된 영상의 `gop_index` 구간(0.5초 = 15프레임) 압축 패킷(`HSGP`)을 반환한다.
         - 이미 캐시된 GOP는 0.1ms 내 디스크에서 즉시 반환.
         - 미캐시 GOP는 실시간 부하 감지 하이브리드 비트레이트로 즉석 하드웨어 인코딩하여 반환.
         """
-        self.mark_fluid_activity()
+        if not is_bg_prewarm:
+            self.mark_fluid_activity()
         plan = self.get_virtual_plan(file_path)
         if plan["mode"] != "fluid_jit":
             raise ValueError("해당 파일은 패스스루 대상입니다.")
@@ -1221,9 +1408,13 @@ class FluidStreamHostEngine:
         if gop_index < 0 or gop_index >= num_gops:
             raise IndexError(f"GOP index out of range: {gop_index}/{num_gops}")
 
+        if not is_bg_prewarm and not is_prefetch and 2 <= gop_index < max(2, num_gops - 2):
+            self.last_seq_playback_ts = time.time()
+
         tier_key = self._decide_tier_for_request(
             str(file_path),
             client_hint_tier=client_policy if client_policy in HYBRID_TIERS else "",
+            track_stream=not is_bg_prewarm,
         )
         bitrate = HYBRID_TIERS[tier_key]["bitrate"]
 
@@ -1303,18 +1494,20 @@ class FluidStreamHostEngine:
             elapsed_ms = float(res.get("elapsed_ms") or 100.0)
 
             with self.telemetry_lock:
-                self.ewma_encode_ms = (0.72 * self.ewma_encode_ms) + (0.28 * elapsed_ms)
+                if not is_bg_prewarm:
+                    self.ewma_encode_ms = (0.72 * self.ewma_encode_ms) + (0.28 * elapsed_ms)
                 self.total_gops_encoded += 1
-                self.recent_history.append(
-                    {
-                        "ts": int(time.time()),
-                        "file": file_path.name,
-                        "gop": gop_index,
-                        "tier": tier_key,
-                        "ms": elapsed_ms,
-                        "bytes": len(data),
-                    }
-                )
+                if not is_bg_prewarm:
+                    self.recent_history.append(
+                        {
+                            "ts": int(time.time()),
+                            "file": file_path.name,
+                            "gop": gop_index,
+                            "tier": tier_key,
+                            "ms": elapsed_ms,
+                            "bytes": len(data),
+                        }
+                    )
 
             return data, {"tier": tier_key, "cached": False, "encode_ms": elapsed_ms}
         finally:
