@@ -158,7 +158,7 @@
 
 - (NSString *)currentAppVersionString {
     NSString *v = [[NSBundle mainBundle] infoDictionary][@"CFBundleShortVersionString"];
-    return (v.length > 0) ? v : @"3.5.1";
+    return (v.length > 0) ? v : @"3.5.2";
 }
 
 - (void)menuCheckForUpdates:(id)sender {

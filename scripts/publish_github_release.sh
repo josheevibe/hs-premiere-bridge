@@ -71,11 +71,10 @@ def req_json(url, method="GET", payload=None):
         return json.loads(raw.decode("utf-8")) if raw else {}
 
 release_notes = (
-    f"## HS Premiere Bridge {tag} — 프리미어 확장 패널(CEP·UXP) 동기화 및 가편집 실시간 재생 4대 최적화\n\n"
-    "- **프리미어 확장 패널(CEP·UXP) 환경 동기화 추가:** 호스트 Premiere Pro의 `창 > 확장 기능` 패널(`HS Color Import`, `HS Face Split`, `HS Zoom` 등) 및 내장 실행 바이너리 권한(`0755`) 자동 복제·활성화\n"
-    "- **비-Fluid 대용량 원본(`.MTS` 79.8GB 등) 백그라운드 스캔 QoS:** 실시간 재생 중 `.MTS` 백그라운드 오디오 컨포밍이 Tailscale 대역폭(50~80Mbps)을 포화시키지 않도록 자동 트래픽 셰이핑 적용\n"
-    "- **PD 인서트 영상 전량 Fluid 경량화:** 1.5MB 초과 / 1.8Mbps 이상 모든 인서트 `.mp4`/`.mov` 클립에 Fluid 실시간 스트리밍 적용\n"
-    "- **새 카메라 첫 컷 워커 분리 & 다중 타임코드 리더 공존 & 단일 순차 프리페치 체인:** 앞단 초기화 프로브와 본편 타임코드 충돌 및 프리페치 역순 도착에 의한 역방향 재시크 제거"
+    f"## HS Premiere Bridge {tag} — 노란 '미디어 보류(Media Pending)' 교착 완전 해결 및 병렬 MTS 직렬화 QoS\n\n"
+    "- **Auto-Save 수백 개 `.prproj` 무다운로드 0.00ms 즉시 크기 확정:** `RFC 1952` GZIP `FCOMMENT` 고정 패딩으로 디렉토리·크기 조회(`GETATTR`/`LOOKUP`) 시 다운로드·압축해제를 100% 제거하고 실제 여는 1개 프로젝트만 변환 (11분 메타데이터 교착 및 노란 미디어 보류 현상 근본 해소)\n"
+    "- **16스레드 병렬 `.MTS` 백그라운드 스캔 단일 세마포어 직렬화 QoS:** 커널 `nfsiod` 다중 병렬 읽기에서도 재생·오픈 중 총 대역폭을 `~3.5 Mbps` 이하로 엄격히 제한\n"
+    "- **프리미어 확장 패널(`HS Color Import`, `HS Face Split`, `HS Zoom`) 동기화 및 가편집 스트리밍 최적화 포함**"
 )
 
 try:

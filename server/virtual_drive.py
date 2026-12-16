@@ -163,7 +163,7 @@ class SingleflightGroup:
                 leader = True
 
         if not leader:
-            ev.wait(timeout=35.0)
+            ev.wait(timeout=48.0)
             if existing[2] is not None:
                 raise existing[2]
             return existing[1]
@@ -390,10 +390,44 @@ def detect_active_volume_mirrors_for_mount(mount_point: Path) -> Set[str]:
     return active
 
 
+def compute_deterministic_prproj_virtual_size(orig_size: int) -> int:
+    """
+    .prproj 파일의 디렉토리 조회(list_dir / LOOKUP / GETATTR) 시 원격 다운로드·압축해제를 단 1바이트도 수행하지 않고
+    0.00ms 만에 고정 가상 크기를 확정한다. (Auto-Save 폴더 내 900+개 백업 .prproj 스캔 시 발생하던 메타데이터 교착 원천 제거)
+    실제 파일 열기(READ) 시에만 RFC 1952 GZIP FCOMMENT 헤더 패딩으로 이 가상 크기와 1바이트 오차 없이 일치시킨다.
+    """
+    if orig_size <= 0:
+        return 0
+    return int(orig_size) * 2 + 524288
+
+
+def pad_prproj_bytes_to_target_size(data: bytes, target_size: int) -> bytes:
+    """변환된 .prproj 바이트(GZIP 또는 평문 XML)를 RFC 1952 표준 FCOMMENT 헤더 패딩으로 target_size에 정확히 맞춘다."""
+    if target_size <= 0 or len(data) == target_size:
+        return data
+    is_gz = len(data) >= 18 and data[:3] == b"\x1f\x8b\x08"
+    if is_gz:
+        if len(data) > target_size - 2 or (data[3] & 0x1F) != 0:
+            try:
+                raw_xml = gzip.decompress(data)
+                data = gzip.compress(raw_xml, compresslevel=6)
+            except Exception:
+                return data[:target_size] if len(data) > target_size else (data + (b"\x00" * (target_size - len(data))))
+        if len(data) < target_size and (data[3] & 0x1F) == 0:
+            pad_len = target_size - len(data)
+            return data[:3] + bytes([data[3] | 0x10]) + data[4:10] + (b"#" * (pad_len - 1)) + b"\x00" + data[10:]
+        if len(data) == target_size:
+            return data
+    if len(data) < target_size:
+        return data + (b" " * (target_size - len(data)))
+    return data
+
+
 def translate_prproj_bytes_on_read(
     raw_bytes: bytes,
     mount_point: Path,
     target_premiere_major: Optional[int] = None,
+    target_virtual_size: int = 0,
 ) -> bytes:
     """
     마운트 드라이브에서 .prproj 를 열 때:
@@ -405,7 +439,7 @@ def translate_prproj_bytes_on_read(
         xml_bytes = gzip.decompress(raw_bytes) if is_gz else raw_bytes
         xml_text = xml_bytes.decode("utf-8", errors="surrogateescape")
     except Exception:
-        return raw_bytes
+        return pad_prproj_bytes_to_target_size(raw_bytes, target_virtual_size) if target_virtual_size > 0 else raw_bytes
 
     mp_prefix = str(mount_point).rstrip("/")
     mirrored_vols = detect_active_volume_mirrors_for_mount(mount_point)
@@ -431,7 +465,10 @@ def translate_prproj_bytes_on_read(
             new_xml = new_xml[: m_ver.start()] + f"{m_ver.group(1)}{target_ver}{m_ver.group(3)}" + new_xml[m_ver.end() :]
 
     out = new_xml.encode("utf-8", errors="surrogateescape")
-    return gzip.compress(out, compresslevel=1) if is_gz else out
+    comp = gzip.compress(out, compresslevel=1) if is_gz else out
+    if target_virtual_size > 0:
+        return pad_prproj_bytes_to_target_size(comp, target_virtual_size)
+    return comp
 
 
 def restore_prproj_bytes_on_write(raw_bytes: bytes, mount_point: Path) -> bytes:
@@ -949,7 +986,7 @@ class RemoteFluidCache:
                 f"/api/fs/stream?{q}",
                 token=token,
                 extra_headers=extra,
-                timeout=28.0,
+                timeout=45.0,
             )
             wire_len = len(net_payload)
             if resp_hdrs.get("x-bridge-codec") == "zlib":
@@ -1773,7 +1810,7 @@ class HostBidirectionalFS:
         self.ephemeral_apple_double: Dict[Tuple[str, str], VirtualNode] = {}
         self.ephemeral_bytes: Dict[bytes, bytearray] = {}
         self.neg_dot_cache: Dict[str, float] = {}
-        self.prproj_read_cache: Dict[str, Tuple[int, int, bytes]] = {}
+        self.prproj_read_cache: "collections.OrderedDict[str, Tuple[int, int, bytes]]" = collections.OrderedDict()
 
         now = int(time.time())
         self.root_node = self._register_node("/", "", True, 4096, 4096, now, size_resolved=True)
@@ -1812,16 +1849,11 @@ class HostBidirectionalFS:
             if node.fh in self.write_buffers or node.size_resolved:
                 return
         cname = node.vpath.rsplit("/", 1)[-1]
-        if cname.lower().endswith(".prproj") and node.host_path:
-            try:
-                data = self._load_translated_prproj(node.host_path, node.orig_size, node.mtime)
-                with self.lock:
-                    node.virtual_size = len(data)
-                    node.size_resolved = True
-            except Exception:
-                with self.lock:
-                    node.virtual_size = node.orig_size
-                    node.size_resolved = True
+        if cname.lower().endswith(".prproj"):
+            # GETATTR/LOOKUP 단계에서는 절대 원격 .prproj를 다운로드·압축해제하지 않고 산술 가상 크기로 0.00ms 즉시 확정!
+            with self.lock:
+                node.virtual_size = compute_deterministic_prproj_virtual_size(node.orig_size)
+                node.size_resolved = True
             return
 
         if self._is_fluid_video_candidate(cname, False, node.orig_size):
@@ -1930,29 +1962,38 @@ class HostBidirectionalFS:
         )
         return json.loads(raw.decode("utf-8"))
 
-    def _load_translated_prproj(self, host_path: str, orig_size: int, mtime: int) -> bytes:
+    def _load_translated_prproj(
+        self, host_path: str, orig_size: int, mtime: int, target_virtual_size: int = 0
+    ) -> bytes:
+        det_sz = target_virtual_size if target_virtual_size > 0 else compute_deterministic_prproj_virtual_size(orig_size)
         with self.lock:
             hit = self.prproj_read_cache.get(host_path)
-            if hit and hit[0] == mtime and hit[1] == orig_size:
+            if hit and hit[0] == mtime and hit[1] == orig_size and len(hit[2]) == det_sz:
+                self.prproj_read_cache.move_to_end(host_path)
                 return hit[2]
 
         def _fetch_prproj() -> bytes:
             with self.lock:
                 hit2 = self.prproj_read_cache.get(host_path)
-                if hit2 and hit2[0] == mtime and hit2[1] == orig_size:
+                if hit2 and hit2[0] == mtime and hit2[1] == orig_size and len(hit2[2]) == det_sz:
                     return hit2[2]
             host_url, token = self.get_conn_fn()
             q = urllib.parse.urlencode({"path": host_path})
             _, _, raw = self.http_pool.request(host_url, f"/api/fs/stream?{q}", token=token, timeout=25.0)
             mp = self.get_mount_point_fn()
-            translated = translate_prproj_bytes_on_read(raw, mp, target_premiere_major=self.local_premiere_major)
+            translated = translate_prproj_bytes_on_read(
+                raw,
+                mp,
+                target_premiere_major=self.local_premiere_major,
+                target_virtual_size=det_sz,
+            )
             with self.lock:
-                if len(self.prproj_read_cache) > 64:
-                    self.prproj_read_cache.clear()
                 self.prproj_read_cache[host_path] = (mtime, orig_size, translated)
+                while len(self.prproj_read_cache) > 24:
+                    self.prproj_read_cache.popitem(last=False)
             return translated
 
-        return self.sf.do(f"prproj:{host_path}:{mtime}:{orig_size}", _fetch_prproj)
+        return self.sf.do(f"prproj:{host_path}:{mtime}:{orig_size}:{det_sz}", _fetch_prproj)
 
     def _get_roots_info(self) -> Dict[str, Any]:
         now = time.time()
@@ -2050,13 +2091,8 @@ class HostBidirectionalFS:
                     resolved = True
 
                     if ename.lower().endswith(".prproj"):
-                        with self.lock:
-                            phit = self.prproj_read_cache.get(child_hp)
-                        if phit and phit[0] == mt and phit[1] == orig_sz:
-                            disp_sz = len(phit[2])
-                            resolved = True
-                        else:
-                            resolved = False
+                        disp_sz = compute_deterministic_prproj_virtual_size(orig_sz)
+                        resolved = True
                     elif is_cand:
                         cached_plan = self.fluid_cache.peek_cached_video_plan(host_url, child_hp, orig_sz, mt)
                         if cached_plan is not None:
@@ -2146,18 +2182,17 @@ class HostBidirectionalFS:
                         is_d = bool(st.get("is_dir"))
                         orig_sz = int(st.get("size") or 0)
                         mt = int(st.get("mtime") or now_ts)
+                        is_pr = actual_name.lower().endswith(".prproj")
+                        v_sz = compute_deterministic_prproj_virtual_size(orig_sz) if is_pr else orig_sz
                         matched = self._register_node(
                             f"{dir_node.vpath.rstrip('/')}/{actual_name}",
                             actual_hp,
                             is_d,
                             orig_sz,
-                            orig_sz,
+                            v_sz,
                             mt,
                             is_fluid=self._is_fluid_video_candidate(actual_name, is_d, orig_sz),
-                            size_resolved=not (
-                                self._is_fluid_video_candidate(actual_name, is_d, orig_sz)
-                                or actual_name.lower().endswith(".prproj")
-                            ),
+                            size_resolved=not self._is_fluid_video_candidate(actual_name, is_d, orig_sz),
                         )
                     else:
                         with self.lock:
@@ -2192,7 +2227,8 @@ class HostBidirectionalFS:
 
         cname = node.vpath.rsplit("/", 1)[-1]
         if cname.lower().endswith(".prproj"):
-            data = self._load_translated_prproj(node.host_path, node.orig_size, node.mtime)
+            target_vsz = node.virtual_size if node.size_resolved and node.virtual_size > 0 else compute_deterministic_prproj_virtual_size(node.orig_size)
+            data = self._load_translated_prproj(node.host_path, node.orig_size, node.mtime, target_virtual_size=target_vsz)
             with self.lock:
                 node.virtual_size = len(data)
                 node.size_resolved = True

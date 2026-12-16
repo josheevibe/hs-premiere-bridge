@@ -1002,6 +1002,7 @@ class FluidStreamHostEngine:
         return starts, segs
 
     def get_virtual_plan(self, file_path: Path) -> Dict[str, Any]:
+        self.mark_fluid_activity()
         st = file_path.stat()
         cache_key = (str(file_path), st.st_size, int(st.st_mtime))
         sig = self._plan_sig(*cache_key)
@@ -1077,6 +1078,7 @@ class FluidStreamHostEngine:
                     ev.set()
 
     def get_virtual_header_bytes(self, file_path: Path) -> bytes:
+        self.mark_fluid_activity()
         st = file_path.stat()
         sig = self._plan_sig(str(file_path), st.st_size, int(st.st_mtime))
         with self.meta_lock:

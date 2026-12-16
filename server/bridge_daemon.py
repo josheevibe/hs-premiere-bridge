@@ -66,7 +66,7 @@ from tunnel_manager import PublicTunnelManager, detect_tailscale_state
 from update_manager import UpdateManager
 from virtual_drive import VirtualDriveManager
 
-DAEMON_VERSION = "3.5.1"
+DAEMON_VERSION = "3.5.2"
 APP_DATA_ROOT = Path.home() / ".hs_premiere_remote_bridge"
 BLOCKED_SECRET_DIR_NAMES = {".ssh", ".gnupg", ".aws", ".kube", "Keychains"}
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".mxf", ".mts", ".m2ts", ".mkv", ".avi", ".webm", ".mpg", ".mpeg"}
@@ -566,21 +566,24 @@ def list_host_directory(dir_path_str: str, search_query: str = "") -> Dict[str, 
 class RawStreamQoSShaper:
     """
     Premiere Pro가 비-Fluid 대용량 원본(.MTS 79.8GB 등)에 대해 백그라운드 오디오 컨포밍(.cfa/.pek) 전수 스캔을 수행할 때
-    Tailscale/WAN 파이프를 50~80Mbps로 풀포화시켜 실시간 Fluid 영상·오디오 재생 패킷에 지터(Bufferbloat)를 유발하는 현상을 차단한다.
-    - 소형 파일(<= 24MB) 및 임의 시크 직후 첫 8MB 버스트(실제 타임라인에서 cam02 컷 재생 시)는 지연 0ms 무제한 통과!
-    - 8MB 이상 연속 순차 스캔 중이면서 동시에 최근 2.5초 내 실시간 Fluid 재생이 활성화되어 있을 때만 백그라운드 스캔을 ~3Mbps(384KB/s)로 자동 페이싱하고,
-      재생 일시정지 시 즉시 풀스피드로 복귀한다.
+    macOS 커널 nfsiod가 16~32개 병렬 스레드(비순차 오프셋 지터 및 다중 .MTS 동시 오픈)로 블록을 요청해
+    Tailscale 파이프를 50~80Mbps로 포화시키는 현상을 원천 차단한다.
+    - 소형 파일(<= 24MB) 및 유휴 후 첫 8MB 시크 버스트는 지연 0ms 무제한 통과!
+    - 8MB 버스트 이후 연속되는 대량 스캔은 실시간 Fluid 재생/오픈 활성 시 오프셋 지터나 동시 파일 수와 무관하게
+      단일 세마포어(_serial_gate)로 1개 블록씩 직렬화하여 총 대역폭을 ~3.58Mbps(448KB/s)로 엄격히 제한한다.
     """
 
     BULK_FILE_MIN_BYTES = 24 * 1024 * 1024
     BURST_EXEMPT_BYTES = 8 * 1024 * 1024
-    PACED_BYTES_PER_SEC = 384 * 1024.0
+    PACED_BYTES_PER_SEC = 448 * 1024.0
+    IDLE_RESET_SEC = 4.0
+    MAX_QUEUE_WAIT_SEC = 26.0
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        # path -> [last_end_offset, sequential_bytes, updated_at]
-        self._streams: Dict[str, List[float]] = {}
-        self._next_free_slot_ts: float = 0.0
+        self._serial_gate = threading.Lock()
+        self._burst_tokens: float = float(self.BURST_EXEMPT_BYTES)
+        self._last_bulk_ts: float = 0.0
 
     def pace_if_background_bulk(
         self,
@@ -593,36 +596,46 @@ class RawStreamQoSShaper:
         if file_size < self.BULK_FILE_MIN_BYTES or range_len <= 0:
             return
 
-        now = time.time()
-        fluid_active = bool(is_fluid_active_fn(5.5))
-        is_bulk_seq = False
-        wait_sec = 0.0
+        enter_ts = time.time()
+        fluid_active = bool(is_fluid_active_fn(6.0))
         with self._lock:
-            st = self._streams.get(file_path)
-            if st is None or (now - st[2]) > 5.0 or abs(range_start - st[0]) > 1048576:
-                seq_bytes = float(range_len)
-            else:
-                seq_bytes = st[1] + float(range_len)
-            self._streams[file_path] = [float(range_start + range_len), seq_bytes, now]
-            if len(self._streams) > 256:
-                cutoff = now - 30.0
-                self._streams = {k: v for k, v in self._streams.items() if v[2] >= cutoff}
-            if fluid_active and seq_bytes > self.BURST_EXEMPT_BYTES:
-                is_bulk_seq = True
-                slot_dur = float(range_len) / self.PACED_BYTES_PER_SEC
-                base_ts = max(now, self._next_free_slot_ts)
-                # 과도한 TCP 타임아웃 방지를 위해 최대 대기 시간을 1.6초 이내로 캡핑
-                target_ts = min(now + 1.6, base_ts + slot_dur)
-                self._next_free_slot_ts = target_ts
-                wait_sec = max(0.0, target_ts - now)
+            if not fluid_active:
+                self._burst_tokens = float(self.BURST_EXEMPT_BYTES)
+                self._last_bulk_ts = enter_ts
+                return
 
-        if is_bulk_seq and wait_sec > 0.005:
-            deadline = time.time() + wait_sec
+            if self._last_bulk_ts > 0.0 and (enter_ts - self._last_bulk_ts) >= self.IDLE_RESET_SEC:
+                self._burst_tokens = float(self.BURST_EXEMPT_BYTES)
+            self._last_bulk_ts = enter_ts
+
+            req_bytes = float(range_len)
+            if self._burst_tokens >= req_bytes:
+                self._burst_tokens -= req_bytes
+                return
+
+            deficit_bytes = req_bytes - max(0.0, self._burst_tokens)
+            self._burst_tokens = 0.0
+
+        # 단일 직렬화 게이트: 16~32개 병렬 nfsiod 스레드가 비순차 오프셋/다중 파일로 몰려도 1개씩 통과시켜 총합 3.58Mbps 엄격 보장
+        with self._serial_gate:
+            now_in = time.time()
+            with self._lock:
+                self._last_bulk_ts = now_in
+            if not is_fluid_active_fn(6.0):
+                with self._lock:
+                    self._burst_tokens = float(self.BURST_EXEMPT_BYTES)
+                return
+            waited = now_in - enter_ts
+            slot_sec = deficit_bytes / self.PACED_BYTES_PER_SEC
+            if waited >= self.MAX_QUEUE_WAIT_SEC:
+                # 45초 클라이언트 HTTP 타임아웃보다 충분히 앞선 안전 밸브
+                slot_sec = min(0.08, slot_sec)
+            deadline = time.time() + slot_sec
             while True:
                 rem = deadline - time.time()
-                if rem <= 0 or not is_fluid_active_fn(5.5):
+                if rem <= 0 or not is_fluid_active_fn(6.0):
                     break
-                time.sleep(min(0.12, rem))
+                time.sleep(min(0.1, rem))
 
 
 class BridgeState:

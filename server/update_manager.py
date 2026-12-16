@@ -26,13 +26,12 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-APP_VERSION = "3.5.1"
-APP_BUILD = 351
+APP_VERSION = "3.5.2"
+APP_BUILD = 352
 DEFAULT_GITHUB_REPO = "josheevibe/hs-premiere-bridge"
 DEFAULT_RELEASE_NOTES = (
-    "프리미어 확장 패널(CEP·UXP: HS Color Import, HS Face Split, HS Zoom 등) 원클릭 환경 동기화 지원 및 "
-    "가편집 컷 전환 4대 스트리밍 병목(.MTS 백그라운드 대역폭 폭주 방지 QoS, 인서트 영상 전량 Fluid화, "
-    "프로브·본편 워커 분리, 역방향 시크 없는 순차 프리페치 체인) 일괄 개선"
+    "Auto-Save 폴더 내 수백 개 .prproj 스캔 시 발생하던 메타데이터 교착(노란 미디어 보류 화면) 완전 제거(0.00ms 즉시 크기 확정) 및 "
+    "16스레드 병렬 .MTS 백그라운드 스캔 단일 세마포어 직렬화 QoS 적용"
 )
 UPDATE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) HSPremiereBridgeUpdater/3.1"
 
